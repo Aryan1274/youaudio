@@ -1,0 +1,31 @@
+{
+  "name": "youaudio",
+  "version": "1.0.0",
+  "description": "Free YouTube Audio Downloader — Convert and download YouTube videos to MP3 and MP4 audio (M4A) with a clean, fast, YouTube-themed interface.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "keywords": [
+    "youtube-audio-downloader",
+    "youtube-audio-download",
+    "youtube-audio-downloader-free",
+    "youtube-to-mp3",
+    "youtube-to-mp4-audio",
+    "youtube-to-m4a",
+    "yt-dlp",
+    "audio-extractor",
+    "nodejs",
+    "express"
+  ],
+  "author": "Aryan1274",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Aryan1274/youaudio.git"
+  },
+  "dependencies": {
+    "express": "^5.1.0"
+  }
+}
