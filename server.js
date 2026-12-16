@@ -25,6 +25,55 @@ const YOUTUBE_HOSTS = new Set([
 ]);
 
 const VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
+const COOKIES_PATH = path.join(os.tmpdir(), 'youaudio-yt-cookies.txt');
+
+/**
+ * Prepares an optional Netscape cookies file from YT_COOKIES or YT_COOKIES_BASE64 env vars.
+ */
+function getCookiesFilePath() {
+  const raw = process.env.YT_COOKIES;
+  const b64 = process.env.YT_COOKIES_BASE64;
+  if (!raw && !b64) return null;
+
+  try {
+    const content = raw || Buffer.from(b64, 'base64').toString('utf8');
+    if (!content.trim()) return null;
+    fs.writeFileSync(COOKIES_PATH, content, 'utf8');
+    return COOKIES_PATH;
+  } catch (err) {
+    console.error('[cookies] Failed to write cookies file:', err.message);
+    return null;
+  }
+}
+
+function buildYtDlpBaseArgs() {
+  const args = [
+    '--no-playlist',
+    '--no-warnings',
+    '--js-runtimes',
+    'node',
+    '--extractor-args',
+    'youtube:player_client=android_vr,tv,web',
+  ];
+
+  const cookiesFile = getCookiesFilePath();
+  if (cookiesFile) {
+    args.push('--cookies', cookiesFile);
+  }
+
+  return args;
+}
+
+function formatYtDlpError(rawMessage, fallbackMessage) {
+  const msg = String(rawMessage || '');
+  if (/not a bot|confirm you.?re not a bot|sign in to confirm/i.test(msg)) {
+    return 'YouTube blocked this cloud server IP (bot check). Add YT_COOKIES in your hosting environment variables to bypass it.';
+  }
+  if (/private video|members-only|unavailable/i.test(msg)) {
+    return 'This YouTube video is private, members-only, or unavailable.';
+  }
+  return fallbackMessage;
+}
 
 /**
  * Extracts and normalizes a YouTube video URL to a canonical watch URL.
@@ -100,9 +149,8 @@ function sanitizeFilename(title, fallbackId) {
 function runYtDlpJson(canonicalUrl) {
   return new Promise((resolve, reject) => {
     const args = [
+      ...buildYtDlpBaseArgs(),
       '--dump-single-json',
-      '--no-playlist',
-      '--no-warnings',
       '--skip-download',
       canonicalUrl,
     ];
@@ -126,9 +174,9 @@ function runYtDlpDownload(canonicalUrl, format, outputTemplate) {
   return new Promise((resolve, reject) => {
     const isMp3 = format === 'mp3';
     const args = [
-      '--no-playlist',
-      '--no-warnings',
+      ...buildYtDlpBaseArgs(),
       '--no-part',
+      ...(isMp3 ? [] : ['-f', 'bestaudio[ext=m4a]/bestaudio']),
       '-x',
       '--audio-format',
       isMp3 ? 'mp3' : 'm4a',
@@ -138,10 +186,6 @@ function runYtDlpDownload(canonicalUrl, format, outputTemplate) {
       outputTemplate,
       canonicalUrl,
     ];
-
-    if (!isMp3) {
-      args.splice(3, 0, '-f', 'bestaudio[ext=m4a]/bestaudio');
-    }
 
     const child = spawn('yt-dlp', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let stderr = '';
@@ -211,8 +255,12 @@ app.post('/api/info', async (req, res) => {
       ],
     });
   } catch (err) {
+    console.error('[/api/info error]', err.message);
     return res.status(502).json({
-      error: 'Could not fetch this YouTube video. Please check the URL or try another video.',
+      error: formatYtDlpError(
+        err.message,
+        'Could not fetch this YouTube video. Please check the URL or try another video.'
+      ),
       details: process.env.NODE_ENV === 'development' ? err.message : undefined,
     });
   }
@@ -284,9 +332,10 @@ app.get('/api/download', async (req, res) => {
     stream.pipe(res);
   } catch (err) {
     await cleanup();
+    console.error('[/api/download error]', err.message);
     if (!res.headersSent) {
       return res.status(502).json({
-        error: 'Audio conversion failed. Please try again.',
+        error: formatYtDlpError(err.message, 'Audio conversion failed. Please try again.'),
         details: process.env.NODE_ENV === 'development' ? err.message : undefined,
       });
     }
