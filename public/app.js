@@ -25,7 +25,8 @@
   const prepareBar = document.getElementById('prepare-bar');
   const progressTrack = prepareWrap.querySelector('.progress-track');
 
-  let activeEventSource = null;
+  let activePollTimer = null;
+  let activeJobToken = 0;
 
   function isLikelyYouTubeUrl(value) {
     try {
@@ -68,17 +69,22 @@
     span.textContent = ready ? labelWhenReady : labelWhenPreparing;
   }
 
-  function resetPrepareUI() {
-    if (activeEventSource) {
-      activeEventSource.close();
-      activeEventSource = null;
+  function stopPolling() {
+    activeJobToken += 1;
+    if (activePollTimer) {
+      clearTimeout(activePollTimer);
+      activePollTimer = null;
     }
+  }
+
+  function resetPrepareUI() {
+    stopPolling();
     prepareWrap.hidden = false;
-    prepareBar.style.width = '5%';
+    prepareBar.style.width = '0%';
     prepareBar.classList.remove('is-done');
-    preparePercent.textContent = '5%';
-    prepareStage.textContent = 'Connecting to YouTube...';
-    progressTrack.setAttribute('aria-valuenow', '5');
+    preparePercent.textContent = '0%';
+    prepareStage.textContent = 'Starting download...';
+    progressTrack.setAttribute('aria-valuenow', '0');
 
     readyPill.classList.add('is-preparing');
     readyPillText.textContent = 'Preparing audio...';
@@ -88,63 +94,80 @@
     setButtonReady(downloadMp4, false, 'Download MP4 Audio', 'Preparing MP4...');
   }
 
-  function startPrepareStream(canonicalUrl) {
-    resetPrepareUI();
+  function applyPrepareState(data) {
+    if (data.error) {
+      stopPolling();
+      prepareWrap.hidden = true;
+      readyPill.classList.remove('is-preparing');
+      readyPillText.textContent = 'Error';
+      showStatus(data.error, 'error');
+      return true;
+    }
 
-    const streamUrl = `/api/prepare-stream?url=${encodeURIComponent(canonicalUrl)}`;
-    const es = new EventSource(streamUrl);
-    activeEventSource = es;
+    const pct = Math.max(0, Math.min(100, Number(data.progress) || 0));
+    prepareBar.style.width = `${pct}%`;
+    preparePercent.textContent = `${pct}%`;
+    progressTrack.setAttribute('aria-valuenow', String(pct));
+    if (data.stage) {
+      prepareStage.textContent = data.stage;
+    }
 
-    es.onmessage = (event) => {
-      let data;
-      try {
-        data = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-
-      if (data.error) {
-        es.close();
-        activeEventSource = null;
-        prepareWrap.hidden = true;
-        readyPill.classList.remove('is-preparing');
-        readyPillText.textContent = 'Error';
-        showStatus(data.error, 'error');
-        return;
-      }
-
-      const pct = Math.max(0, Math.min(100, Number(data.progress) || 0));
-      prepareBar.style.width = `${pct}%`;
-      preparePercent.textContent = `${pct}%`;
-      progressTrack.setAttribute('aria-valuenow', String(pct));
-      if (data.stage) {
-        prepareStage.textContent = data.stage;
-      }
-
-      if (data.mp4Ready) {
-        setButtonReady(downloadMp4, true, 'Download MP4 Audio', 'Preparing MP4...');
-      }
-      if (data.mp3Ready) {
-        setButtonReady(downloadMp3, true, 'Download MP3', 'Preparing MP3...');
-      }
-
-      if (data.done) {
-        es.close();
-        activeEventSource = null;
-        prepareBar.classList.add('is-done');
-        readyPill.classList.remove('is-preparing');
-        readyPillText.textContent = 'Ready for instant download';
-        readyNote.textContent = 'Both MP3 and MP4 Audio are ready — click to download immediately!';
-      }
-    };
-
-    es.onerror = () => {
-      // If SSE drops, enable buttons so fallback streaming still works
-      es.close();
-      activeEventSource = null;
+    if (data.mp4Ready) {
       setButtonReady(downloadMp4, true, 'Download MP4 Audio', 'Preparing MP4...');
+    }
+    if (data.mp3Ready) {
       setButtonReady(downloadMp3, true, 'Download MP3', 'Preparing MP3...');
+    }
+
+    if (data.done) {
+      stopPolling();
+      prepareBar.classList.add('is-done');
+      readyPill.classList.remove('is-preparing');
+      readyPillText.textContent = 'Ready for instant download';
+      readyNote.textContent = 'Both MP3 and MP4 Audio are ready — click to download immediately!';
+      return true;
+    }
+
+    return false;
+  }
+
+  async function startPrepareStream(canonicalUrl) {
+    resetPrepareUI();
+    const myToken = activeJobToken;
+
+    try {
+      const startRes = await fetch('/api/prepare', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: canonicalUrl }),
+      });
+      if (myToken !== activeJobToken) return;
+      if (startRes.ok) {
+        const initial = await startRes.json();
+        if (applyPrepareState(initial)) return;
+      }
+    } catch {
+      // Continue to polling
+    }
+
+    const poll = async () => {
+      if (myToken !== activeJobToken) return;
+      try {
+        const res = await fetch(`/api/prepare-status?url=${encodeURIComponent(canonicalUrl)}`);
+        if (myToken !== activeJobToken) return;
+        if (res.ok) {
+          const data = await res.json();
+          if (applyPrepareState(data)) return;
+        }
+      } catch {
+        // Retry on next tick
+      }
+      if (myToken === activeJobToken) {
+        activePollTimer = setTimeout(poll, 450);
+      }
     };
+
+    activePollTimer = setTimeout(poll, 450);
   }
 
   // Clear error state on input

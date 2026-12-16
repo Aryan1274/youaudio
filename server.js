@@ -11,7 +11,8 @@ const PORT = Number(process.env.PORT) || 3000;
 app.disable('x-powered-by');
 app.use(express.json({ limit: '16kb' }));
 app.use(express.static(path.join(__dirname, 'public'), {
-  maxAge: process.env.NODE_ENV === 'production' ? '1d' : 0,
+  maxAge: 0,
+  etag: true,
 }));
 
 const YOUTUBE_HOSTS = new Set([
@@ -459,6 +460,65 @@ app.post('/api/info', async (req, res) => {
       details: process.env.NODE_ENV === 'development' ? err.message : undefined,
     });
   }
+});
+
+app.post('/api/prepare', (req, res) => {
+  const parsed = parseYouTubeUrl(req.body?.url);
+  if (!parsed) {
+    return res.status(400).json({ error: 'Invalid YouTube URL.' });
+  }
+
+  const cached = preparedCache.get(parsed.videoId);
+  if (cached && cached.mp4Path && cached.mp3Path && fs.existsSync(cached.mp4Path) && fs.existsSync(cached.mp3Path)) {
+    return res.json({
+      progress: 100,
+      stage: 'Ready for instant download!',
+      mp4Ready: true,
+      mp3Ready: true,
+      done: true,
+    });
+  }
+
+  const job = startPrepareJob(parsed.videoId, parsed.canonicalUrl);
+  return res.json(job.lastEvent);
+});
+
+app.get('/api/prepare-status', (req, res) => {
+  const parsed = parseYouTubeUrl(req.query.url);
+  if (!parsed) {
+    return res.status(400).json({ error: 'Invalid YouTube URL.' });
+  }
+
+  res.setHeader('Cache-Control', 'no-store');
+
+  const cached = preparedCache.get(parsed.videoId);
+  if (cached && cached.mp4Path && cached.mp3Path && fs.existsSync(cached.mp4Path) && fs.existsSync(cached.mp3Path)) {
+    return res.json({
+      progress: 100,
+      stage: 'Ready for instant download!',
+      mp4Ready: true,
+      mp3Ready: true,
+      done: true,
+    });
+  }
+
+  const job = inFlightPrepares.get(parsed.videoId);
+  if (job) {
+    return res.json(job.lastEvent);
+  }
+
+  if (cached && cached.mp4Path && fs.existsSync(cached.mp4Path)) {
+    return res.json({
+      progress: 78,
+      stage: 'MP4 Audio ready! Converting MP3...',
+      mp4Ready: true,
+      mp3Ready: false,
+      done: false,
+    });
+  }
+
+  const started = startPrepareJob(parsed.videoId, parsed.canonicalUrl);
+  return res.json(started.lastEvent);
 });
 
 app.get('/api/prepare-stream', (req, res) => {
