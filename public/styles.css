@@ -589,6 +589,10 @@ body {
   gap: 1rem;
 }
 
+.format-grid-single {
+  grid-template-columns: 1fr;
+}
+
 .format-option {
   display: flex;
   flex-direction: column;
