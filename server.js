@@ -1,8 +1,6 @@
 const express = require('express');
 const { execFile, spawn } = require('child_process');
-const crypto = require('crypto');
 const fs = require('fs');
-const fsp = require('fs/promises');
 const os = require('os');
 const path = require('path');
 
@@ -44,7 +42,6 @@ function getCookiesFilePath() {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith('#')) return trimmed;
         if (trimmed.includes('\t')) return trimmed;
-        // Convert space-separated Netscape cookie lines (e.g. from web textareas) to tab-separated
         const parts = trimmed.split(/\s+/);
         return parts.length >= 7 ? parts.slice(0, 6).concat(parts.slice(6).join(' ')).join('\t') : trimmed;
       });
@@ -63,6 +60,8 @@ function buildYtDlpBaseArgs() {
   const args = [
     '--no-playlist',
     '--no-warnings',
+    '--socket-timeout',
+    '15',
     '--js-runtimes',
     'node',
     '--extractor-args',
@@ -148,7 +147,7 @@ function parseYouTubeUrl(rawUrl) {
 }
 
 function formatDuration(seconds) {
-  if (!Number.isFinite(seconds) || seconds <= 0) return 'Live / Unknown';
+  if (!Number.isFinite(seconds) || seconds <= 0) return 'Audio';
   const total = Math.floor(seconds);
   const hrs = Math.floor(total / 3600);
   const mins = Math.floor((total % 3600) / 60);
@@ -168,61 +167,80 @@ function sanitizeFilename(title, fallbackId) {
   return cleaned || `youaudio-${fallbackId}`;
 }
 
-function runYtDlpJson(canonicalUrl) {
-  return new Promise((resolve, reject) => {
-    const args = [
-      ...buildYtDlpBaseArgs(),
-      '--dump-single-json',
-      '--skip-download',
-      canonicalUrl,
-    ];
+/**
+ * Fast metadata lookup (~300-800ms) using YouTube oEmbed + watch page duration check.
+ */
+async function fetchFastVideoInfo(canonicalUrl, videoId) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
 
-    execFile('yt-dlp', args, { timeout: 45000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) {
-        const message = (stderr || err.message || 'Failed to fetch video info').trim();
-        reject(new Error(message));
-        return;
+  try {
+    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`;
+    const [oembedRes, pageRes] = await Promise.allSettled([
+      fetch(oembedUrl, { signal: controller.signal }),
+      fetch(canonicalUrl, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+      }),
+    ]);
+
+    if (oembedRes.status !== 'fulfilled' || !oembedRes.value.ok) {
+      return null;
+    }
+
+    const oembed = await oembedRes.value.json();
+    let duration = 0;
+
+    if (pageRes.status === 'fulfilled' && pageRes.value.ok) {
+      const html = await pageRes.value.text();
+      if (/"isLiveContent":true/i.test(html) && /"isLive":true/i.test(html)) {
+        throw new Error('LIVE_STREAM');
       }
-      try {
-        resolve(JSON.parse(stdout));
-      } catch {
-        reject(new Error('Invalid metadata returned by extractor.'));
+      const match = html.match(/"lengthSeconds":"(\d+)"/);
+      if (match) {
+        duration = Number(match[1]);
       }
-    });
-  });
+    }
+
+    return {
+      title: oembed.title || 'YouTube Audio',
+      channel: oembed.author_name || 'YouTube Creator',
+      duration,
+      thumbnail: oembed.thumbnail_url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-function runYtDlpDownload(canonicalUrl, format, outputTemplate) {
+function runYtDlpFastPrint(canonicalUrl) {
   return new Promise((resolve, reject) => {
-    const isMp3 = format === 'mp3';
     const args = [
       ...buildYtDlpBaseArgs(),
-      '--no-part',
-      ...(isMp3 ? [] : ['-f', 'bestaudio[ext=m4a]/bestaudio']),
-      '-x',
-      '--audio-format',
-      isMp3 ? 'mp3' : 'm4a',
-      '--audio-quality',
-      '0',
-      '-o',
-      outputTemplate,
+      '--skip-download',
+      '--print',
+      '%(title)s\t%(channel)s\t%(duration)s\t%(is_live)s',
       canonicalUrl,
     ];
 
-    const child = spawn('yt-dlp', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    let stderr = '';
-
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString();
-    });
-
-    child.on('error', (err) => reject(err));
-    child.on('close', (code) => {
-      if (code === 0) {
-        resolve();
-      } else {
-        reject(new Error(stderr.trim() || `yt-dlp exited with code ${code}`));
+    execFile('yt-dlp', args, { timeout: 30000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) {
+        reject(new Error((stderr || err.message || 'Failed to fetch video info').trim()));
+        return;
       }
+      const [title, channel, durationRaw, isLiveRaw] = stdout.trim().split('\t');
+      if (isLiveRaw === 'True') {
+        reject(new Error('LIVE_STREAM'));
+        return;
+      }
+      resolve({
+        title: title || 'YouTube Audio',
+        channel: channel || 'YouTube Creator',
+        duration: Number(durationRaw) || 0,
+      });
     });
   });
 }
@@ -240,43 +258,47 @@ app.post('/api/info', async (req, res) => {
   }
 
   try {
-    const info = await runYtDlpJson(parsed.canonicalUrl);
-    if (info.is_live) {
-      return res.status(400).json({
-        error: 'Live streams cannot be converted. Please use a standard YouTube video URL.',
-      });
-    }
+    let info = await fetchFastVideoInfo(parsed.canonicalUrl, parsed.videoId);
 
-    const thumbnail =
-      info.thumbnail ||
-      `https://i.ytimg.com/vi/${parsed.videoId}/hqdefault.jpg`;
+    if (!info) {
+      const fallback = await runYtDlpFastPrint(parsed.canonicalUrl);
+      info = {
+        ...fallback,
+        thumbnail: `https://i.ytimg.com/vi/${parsed.videoId}/hqdefault.jpg`,
+      };
+    }
 
     return res.json({
       id: parsed.videoId,
       url: parsed.canonicalUrl,
-      title: info.title || 'YouTube Audio',
-      channel: info.channel || info.uploader || 'YouTube Creator',
-      duration: info.duration || 0,
+      title: info.title,
+      channel: info.channel,
+      duration: info.duration,
       durationText: formatDuration(info.duration),
-      thumbnail,
+      thumbnail: info.thumbnail,
       formats: [
         {
           id: 'mp3',
           label: 'MP3 Audio',
           ext: 'mp3',
-          quality: '320 kbps',
+          quality: 'High Quality',
           description: 'Universal MP3 audio compatible with all devices',
         },
         {
           id: 'mp4',
           label: 'MP4 Audio',
           ext: 'm4a',
-          quality: 'High AAC',
+          quality: 'Original AAC',
           description: 'Crisp MPEG-4 audio (M4A) with smaller file size',
         },
       ],
     });
   } catch (err) {
+    if (err.message === 'LIVE_STREAM') {
+      return res.status(400).json({
+        error: 'Live streams cannot be converted. Please use a standard YouTube video URL.',
+      });
+    }
     console.error('[/api/info error]', err.message);
     return res.status(502).json({
       error: formatYtDlpError(
@@ -288,7 +310,7 @@ app.post('/api/info', async (req, res) => {
   }
 });
 
-app.get('/api/download', async (req, res) => {
+app.get('/api/download', (req, res) => {
   const parsed = parseYouTubeUrl(req.query.url);
   const format = String(req.query.format || '').toLowerCase();
 
@@ -299,69 +321,115 @@ app.get('/api/download', async (req, res) => {
     return res.status(400).json({ error: 'Invalid format. Only mp3 and mp4 audio are supported.' });
   }
 
-  const tmpDir = path.join(os.tmpdir(), `youaudio-${crypto.randomUUID()}`);
-  let cleanedUp = false;
+  const isMp3 = format === 'mp3';
+  const targetExt = isMp3 ? '.mp3' : '.m4a';
+  const baseName = sanitizeFilename(req.query.title, parsed.videoId);
+  const downloadName = `${baseName}${targetExt}`;
+  const asciiFallback = downloadName.replace(/[^\x20-\x7E]/g, '_') || `youaudio-${parsed.videoId}${targetExt}`;
 
-  const cleanup = async () => {
-    if (cleanedUp) return;
-    cleanedUp = true;
-    try {
-      await fsp.rm(tmpDir, { recursive: true, force: true });
-    } catch {
-      // Ignore cleanup errors
+  const ytdlpArgs = [
+    ...buildYtDlpBaseArgs(),
+    '-N',
+    '4',
+    '-f',
+    isMp3 ? 'bestaudio/best' : 'bestaudio[ext=m4a]/bestaudio',
+    '-o',
+    '-',
+    parsed.canonicalUrl,
+  ];
+
+  const ytdlp = spawn('yt-dlp', ytdlpArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+  let ffmpeg = null;
+  let outputStream = ytdlp.stdout;
+  let ytdlpStderr = '';
+  let ffmpegStderr = '';
+  let headersSent = false;
+  let closed = false;
+
+  const cleanupProcesses = () => {
+    if (closed) return;
+    closed = true;
+    if (ytdlp && !ytdlp.killed) ytdlp.kill('SIGTERM');
+    if (ffmpeg && !ffmpeg.killed) ffmpeg.kill('SIGTERM');
+  };
+
+  if (isMp3) {
+    ffmpeg = spawn(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-i',
+        'pipe:0',
+        '-vn',
+        '-c:a',
+        'libmp3lame',
+        '-b:a',
+        '192k',
+        '-f',
+        'mp3',
+        'pipe:1',
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+
+    ytdlp.stdout.pipe(ffmpeg.stdin);
+    ffmpeg.stdin.on('error', () => {});
+    ffmpeg.stderr.on('data', (chunk) => {
+      ffmpegStderr += chunk.toString();
+    });
+    outputStream = ffmpeg.stdout;
+  }
+
+  ytdlp.stderr.on('data', (chunk) => {
+    ytdlpStderr += chunk.toString();
+  });
+
+  // Start browser download immediately on first audio chunk
+  outputStream.once('data', (firstChunk) => {
+    if (closed) return;
+    headersSent = true;
+    res.writeHead(200, {
+      'Content-Type': isMp3 ? 'audio/mpeg' : 'audio/mp4',
+      'Content-Disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(downloadName)}`,
+      'Cache-Control': 'no-store',
+    });
+    res.write(firstChunk);
+    outputStream.pipe(res);
+  });
+
+  const handleFailure = (reason) => {
+    cleanupProcesses();
+    console.error('[/api/download error]', reason);
+    if (!headersSent && !res.headersSent) {
+      res.status(502).json({
+        error: formatYtDlpError(reason, 'Audio conversion failed. Please try again.'),
+      });
+    } else if (!res.writableEnded) {
+      res.end();
     }
   };
 
-  try {
-    await fsp.mkdir(tmpDir, { recursive: true });
-    const outputTemplate = path.join(tmpDir, 'audio.%(ext)s');
-
-    await runYtDlpDownload(parsed.canonicalUrl, format, outputTemplate);
-
-    const files = await fsp.readdir(tmpDir);
-    const targetExt = format === 'mp3' ? '.mp3' : '.m4a';
-    const audioFile = files.find((f) => f.toLowerCase().endsWith(targetExt)) || files[0];
-
-    if (!audioFile) {
-      await cleanup();
-      return res.status(500).json({ error: 'Audio conversion failed. No output file generated.' });
+  ytdlp.on('error', (err) => handleFailure(err.message));
+  ytdlp.on('close', (code) => {
+    if (code !== 0 && !headersSent) {
+      handleFailure(ytdlpStderr || `yt-dlp exited with code ${code}`);
     }
+  });
 
-    const filePath = path.join(tmpDir, audioFile);
-    const stat = await fsp.stat(filePath);
-    const baseName = sanitizeFilename(req.query.title, parsed.videoId);
-    const downloadName = `${baseName}${targetExt}`;
-    const asciiFallback = downloadName.replace(/[^\x20-\x7E]/g, '_') || `youaudio-${parsed.videoId}${targetExt}`;
-
-    res.setHeader('Content-Type', format === 'mp3' ? 'audio/mpeg' : 'audio/mp4');
-    res.setHeader('Content-Length', stat.size);
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(downloadName)}`
-    );
-    res.setHeader('Cache-Control', 'no-store');
-
-    res.on('finish', cleanup);
-    res.on('close', cleanup);
-
-    const stream = fs.createReadStream(filePath);
-    stream.on('error', async () => {
-      await cleanup();
-      if (!res.headersSent) {
-        res.status(500).end('Failed to stream audio file.');
+  if (ffmpeg) {
+    ffmpeg.on('error', (err) => handleFailure(err.message));
+    ffmpeg.on('close', (code) => {
+      if (code !== 0 && !headersSent) {
+        handleFailure(ffmpegStderr || ytdlpStderr || `ffmpeg exited with code ${code}`);
+      } else if (!res.writableEnded) {
+        res.end();
       }
     });
-    stream.pipe(res);
-  } catch (err) {
-    await cleanup();
-    console.error('[/api/download error]', err.message);
-    if (!res.headersSent) {
-      return res.status(502).json({
-        error: formatYtDlpError(err.message, 'Audio conversion failed. Please try again.'),
-        details: process.env.NODE_ENV === 'development' ? err.message : undefined,
-      });
-    }
   }
+
+  res.on('close', cleanupProcesses);
 });
 
 app.listen(PORT, () => {
