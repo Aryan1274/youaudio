@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>YouAudio — Free YouTube Audio Downloader (MP4 Audio / M4A)</title>
-  <meta name="description" content="Free YouTube audio downloader to convert and download YouTube videos in crisp MP4 audio (M4A) format. Fast, simple, and free YouTube audio download tool with no registration.">
-  <meta name="keywords" content="youtube audio download, youtube audio downloader, youtube audio downloader free, youtube to mp4 audio, youtube to m4a, download audio from youtube">
+  <title>YouAudio — Free YouTube Audio Downloader (MP3 &amp; MP4 Audio)</title>
+  <meta name="description" content="Free YouTube audio downloader to convert and download YouTube videos in MP3 or MP4 audio (M4A) format. Fast, simple, and free YouTube audio download tool with no registration.">
+  <meta name="keywords" content="youtube audio download, youtube audio downloader, youtube audio downloader free, youtube to mp3, youtube to mp4 audio, youtube to m4a, download audio from youtube">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
   <meta name="theme-color" content="#FF0000">
   <link rel="canonical" href="https://youaudio.app/">
@@ -23,7 +23,7 @@
   <meta name="twitter:title" content="YouAudio — Free YouTube Audio Downloader">
   <meta name="twitter:description" content="Simple and free YouTube audio downloader. Convert YouTube videos to MP3 or MP4 audio in two clicks.">
 
-  <link rel="stylesheet" href="/styles.css?v=4">
+  <link rel="stylesheet" href="/styles.css?v=3">
 
   <!-- Structured Data: WebApplication + FAQPage -->
   <script type="application/ld+json">
@@ -87,7 +87,7 @@
           </svg>
         </span>
         <span class="brand-name">You<strong>Audio</strong></span>
-        <span class="brand-tag">MP4 Audio</span>
+        <span class="brand-tag">MP3 &amp; MP4</span>
       </a>
 
       <nav class="header-nav" aria-label="Primary navigation">
@@ -108,13 +108,13 @@
                 <span class="eq-bars"><i></i><i></i><i></i></span>
                 YouTube Audio
               </span>
+              <span class="pill">MP3 320kbps</span>
               <span class="pill">MP4 Audio (M4A)</span>
-              <span class="pill">Original AAC Quality</span>
               <span class="pill">100% Free</span>
             </div>
             <h1>Free YouTube Audio Downloader</h1>
             <p class="subtitle">
-              Paste any YouTube video link, click <strong>Convert</strong>, and save crisp <strong>MP4 audio (M4A)</strong> in seconds — zero ads, zero clutter.
+              Paste any YouTube video link, click <strong>Convert</strong>, and save crisp <strong>MP3</strong> or <strong>MP4 audio</strong> in seconds — zero ads, zero clutter.
             </p>
           </div>
 
@@ -203,17 +203,34 @@
               </div>
             </div>
 
-            <div class="format-grid format-grid-single">
+            <div class="format-grid">
+              <div class="format-option format-mp3-card">
+                <div class="format-info">
+                  <div class="format-title-row">
+                    <span class="format-tag tag-mp3">MP3</span>
+                    <h3>MP3 Audio</h3>
+                    <span class="quality-pill">320 kbps</span>
+                  </div>
+                  <p>Universal format for phones, cars &amp; every music player</p>
+                </div>
+                <a id="download-mp3" href="#" class="download-btn download-mp3" data-format="mp3">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true">
+                    <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+                  </svg>
+                  <span>Download MP3</span>
+                </a>
+              </div>
+
               <div class="format-option format-mp4-card">
                 <div class="format-info">
                   <div class="format-title-row">
-                    <span class="format-tag tag-mp3">MP4 AUDIO</span>
-                    <h3>MP4 Audio (M4A)</h3>
-                    <span class="quality-pill">Original AAC</span>
+                    <span class="format-tag tag-mp4">MP4</span>
+                    <h3>MP4 Audio</h3>
+                    <span class="quality-pill">M4A / AAC</span>
                   </div>
-                  <p>Crisp original YouTube audio — works on all phones, PCs &amp; editing apps</p>
+                  <p>Crisp original AAC stream with smaller file size</p>
                 </div>
-                <a id="download-mp4" href="#" class="download-btn download-mp3" data-format="mp4">
+                <a id="download-mp4" href="#" class="download-btn download-mp4" data-format="mp4">
                   <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true">
                     <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
                   </svg>
@@ -336,6 +353,6 @@
     </div>
   </footer>
 
-  <script src="/app.js?v=4" defer></script>
+  <script src="/app.js?v=3" defer></script>
 </body>
 </html>

@@ -331,11 +331,12 @@ function startPrepareJob(videoId, canonicalUrl) {
           const match = text.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
           if (match) {
             const dlPct = Math.min(100, Number(match[1]));
-            const overall = Math.round(15 + dlPct * 0.75); // 15% -> 90%
+            const overall = Math.round(15 + dlPct * 0.5); // 15% -> 65%
             job.emit({
               progress: overall,
-              stage: `Downloading MP4 audio (${Math.round(dlPct)}%)...`,
+              stage: `Downloading audio (${Math.round(dlPct)}%)...`,
               mp4Ready: false,
+              mp3Ready: false,
             });
           }
         });
@@ -358,18 +359,29 @@ function startPrepareJob(videoId, canonicalUrl) {
       }
 
       const sourcePath = path.join(dir, sourceFile);
-      const mp4Path = path.join(dir, 'audio.m4a');
+      let mp4Path = path.join(dir, 'audio.m4a');
+      const mp3Path = path.join(dir, 'audio.mp3');
 
       if (sourceFile.toLowerCase().endsWith('.m4a')) {
         await fsp.rename(sourcePath, mp4Path);
       } else {
-        job.emit({ progress: 92, stage: 'Finalizing MP4 Audio...', mp4Ready: false });
-        await runFfmpegConvert(sourcePath, ['-vn', '-c:a', 'aac', '-b:a', '160k', mp4Path]);
+        job.emit({ progress: 70, stage: 'Preparing MP4 Audio...', mp4Ready: false, mp3Ready: false });
+        await runFfmpegConvert(sourcePath, ['-vn', '-c:a', 'aac', '-b:a', '192k', mp4Path]);
+      }
+
+      // MP4 Audio is ready immediately!
+      preparedCache.set(videoId, { dir, mp4Path, mp3Path: null, createdAt: Date.now() });
+      job.emit({ progress: 78, stage: 'MP4 Audio ready! Converting MP3...', mp4Ready: true, mp3Ready: false });
+
+      const mp3Input = fs.existsSync(mp4Path) ? mp4Path : sourcePath;
+      await runFfmpegConvert(mp3Input, ['-vn', '-c:a', 'libmp3lame', '-b:a', '160k', '-compression_level', '7', mp3Path]);
+
+      if (fs.existsSync(sourcePath) && sourcePath !== mp4Path) {
         await fsp.rm(sourcePath, { force: true }).catch(() => {});
       }
 
-      preparedCache.set(videoId, { dir, mp4Path, createdAt: Date.now() });
-      job.emit({ progress: 100, stage: 'Ready for instant download!', mp4Ready: true, done: true });
+      preparedCache.set(videoId, { dir, mp4Path, mp3Path, createdAt: Date.now() });
+      job.emit({ progress: 100, stage: 'Ready for instant download!', mp4Ready: true, mp3Ready: true, done: true });
     } catch (err) {
       await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
       console.error('[/api/prepare error]', err.message);
@@ -418,11 +430,18 @@ app.post('/api/info', async (req, res) => {
       thumbnail: info.thumbnail,
       formats: [
         {
+          id: 'mp3',
+          label: 'MP3 Audio',
+          ext: 'mp3',
+          quality: 'High Quality',
+          description: 'Universal MP3 audio compatible with all devices',
+        },
+        {
           id: 'mp4',
           label: 'MP4 Audio',
           ext: 'm4a',
           quality: 'Original AAC',
-          description: 'Crisp MPEG-4 audio (M4A) compatible with phones, PCs & editing apps',
+          description: 'Crisp MPEG-4 audio (M4A) with smaller file size',
         },
       ],
     });
@@ -450,11 +469,12 @@ app.post('/api/prepare', (req, res) => {
   }
 
   const cached = preparedCache.get(parsed.videoId);
-  if (cached && cached.mp4Path && fs.existsSync(cached.mp4Path)) {
+  if (cached && cached.mp4Path && cached.mp3Path && fs.existsSync(cached.mp4Path) && fs.existsSync(cached.mp3Path)) {
     return res.json({
       progress: 100,
       stage: 'Ready for instant download!',
       mp4Ready: true,
+      mp3Ready: true,
       done: true,
     });
   }
@@ -472,11 +492,12 @@ app.get('/api/prepare-status', (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
 
   const cached = preparedCache.get(parsed.videoId);
-  if (cached && cached.mp4Path && fs.existsSync(cached.mp4Path)) {
+  if (cached && cached.mp4Path && cached.mp3Path && fs.existsSync(cached.mp4Path) && fs.existsSync(cached.mp3Path)) {
     return res.json({
       progress: 100,
       stage: 'Ready for instant download!',
       mp4Ready: true,
+      mp3Ready: true,
       done: true,
     });
   }

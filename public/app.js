@@ -15,6 +15,7 @@
   const videoDuration = document.getElementById('video-duration');
   const videoTitle = document.getElementById('video-title');
   const videoChannel = document.getElementById('video-channel');
+  const downloadMp3 = document.getElementById('download-mp3');
   const downloadMp4 = document.getElementById('download-mp4');
   const downloadStatus = document.getElementById('download-status');
 
@@ -87,9 +88,10 @@
 
     readyPill.classList.add('is-preparing');
     readyPillText.textContent = 'Preparing audio...';
-    readyNote.textContent = 'Preparing your MP4 audio file so download starts in 1 second...';
+    readyNote.textContent = 'Preparing your MP3 & MP4 audio files so download starts in 1 second...';
 
-    setButtonReady(downloadMp4, false, 'Download MP4 Audio', 'Preparing MP4 Audio...');
+    setButtonReady(downloadMp3, false, 'Download MP3', 'Preparing MP3...');
+    setButtonReady(downloadMp4, false, 'Download MP4 Audio', 'Preparing MP4...');
   }
 
   function applyPrepareState(data) {
@@ -111,7 +113,10 @@
     }
 
     if (data.mp4Ready) {
-      setButtonReady(downloadMp4, true, 'Download MP4 Audio', 'Preparing MP4 Audio...');
+      setButtonReady(downloadMp4, true, 'Download MP4 Audio', 'Preparing MP4...');
+    }
+    if (data.mp3Ready) {
+      setButtonReady(downloadMp3, true, 'Download MP3', 'Preparing MP3...');
     }
 
     if (data.done) {
@@ -119,7 +124,7 @@
       prepareBar.classList.add('is-done');
       readyPill.classList.remove('is-preparing');
       readyPillText.textContent = 'Ready for instant download';
-      readyNote.textContent = 'Your MP4 Audio (M4A) is ready — click to download immediately!';
+      readyNote.textContent = 'Both MP3 and MP4 Audio are ready — click to download immediately!';
       return true;
     }
 
@@ -248,6 +253,7 @@
       videoChannel.textContent = data.channel;
 
       const baseQuery = `url=${encodeURIComponent(data.url)}&title=${encodeURIComponent(data.title)}`;
+      downloadMp3.href = `/api/download?${baseQuery}&format=mp3`;
       downloadMp4.href = `/api/download?${baseQuery}&format=mp4`;
 
       resultCard.hidden = false;
@@ -263,12 +269,15 @@
   });
 
   // Download feedback
-  downloadMp4.addEventListener('click', (e) => {
-    if (downloadMp4.classList.contains('is-preparing')) {
-      e.preventDefault();
-      return;
-    }
-    downloadStatus.textContent = 'Downloading your MP4 Audio (M4A) file now!';
-    downloadStatus.classList.add('is-visible');
+  [downloadMp3, downloadMp4].forEach((link) => {
+    link.addEventListener('click', (e) => {
+      if (link.classList.contains('is-preparing')) {
+        e.preventDefault();
+        return;
+      }
+      const formatLabel = link.dataset.format === 'mp3' ? 'MP3' : 'MP4 Audio (M4A)';
+      downloadStatus.textContent = `Downloading your ${formatLabel} file now!`;
+      downloadStatus.classList.add('is-visible');
+    });
   });
 })();
