@@ -449,11 +449,72 @@ body {
   border-radius: var(--radius-pill);
 }
 
+.ready-pill.is-preparing {
+  color: var(--yt-red);
+  background: var(--yt-red-soft);
+}
+
 .ready-pill .dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
+  background: currentColor;
+}
+
+.ready-pill.is-preparing .dot {
+  animation: pulseDot 1s ease-in-out infinite;
+}
+
+@keyframes pulseDot {
+  0%, 100% {
+    opacity: 0.4;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+}
+
+.prepare-progress-wrap {
+  margin-block-end: 1.35rem;
+}
+
+.progress-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-block-end: 0.45rem;
+}
+
+.progress-track {
+  width: 100%;
+  height: 10px;
+  background: var(--bg-subtle);
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  border: 1px solid var(--border-color);
+}
+
+.progress-bar {
+  width: 0%;
+  height: 100%;
+  background: linear-gradient(90deg, #ff0000 0%, #ff4d4d 100%);
+  border-radius: var(--radius-pill);
+  transition: width 0.25s ease;
+}
+
+.progress-bar.is-done {
   background: var(--success-text);
+}
+
+.download-btn.is-preparing {
+  opacity: 0.55;
+  pointer-events: none;
+  cursor: wait;
 }
 
 .video-meta {

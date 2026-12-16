@@ -1,6 +1,7 @@
 const express = require('express');
 const { execFile, spawn } = require('child_process');
 const fs = require('fs');
+const fsp = require('fs/promises');
 const os = require('os');
 const path = require('path');
 
@@ -24,6 +25,34 @@ const YOUTUBE_HOSTS = new Set([
 
 const VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
 const COOKIES_PATH = path.join(os.tmpdir(), 'youaudio-yt-cookies.txt');
+const CACHE_ROOT = path.join(os.tmpdir(), 'youaudio-cache');
+const CACHE_TTL_MS = 15 * 60 * 1000;
+const MAX_CACHE_ITEMS = 8;
+
+// Map<videoId, { dir, mp3Path, mp4Path, createdAt }>
+const preparedCache = new Map();
+// Map<videoId, { promise, listeners: Set<fn>, lastEvent }>
+const inFlightPrepares = new Map();
+
+function cleanupOldCache() {
+  const now = Date.now();
+  for (const [id, entry] of preparedCache.entries()) {
+    if (now - entry.createdAt > CACHE_TTL_MS) {
+      preparedCache.delete(id);
+      fsp.rm(entry.dir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+  while (preparedCache.size > MAX_CACHE_ITEMS) {
+    const oldestKey = preparedCache.keys().next().value;
+    const oldest = preparedCache.get(oldestKey);
+    preparedCache.delete(oldestKey);
+    if (oldest) {
+      fsp.rm(oldest.dir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+}
+
+setInterval(cleanupOldCache, 60 * 1000).unref();
 
 /**
  * Prepares an optional Netscape cookies file from YT_COOKIES or YT_COOKIES_BASE64 env vars.
@@ -64,14 +93,10 @@ function buildYtDlpBaseArgs() {
     '15',
     '--js-runtimes',
     'node',
-    '--extractor-args',
-    cookiesFile
-      ? 'youtube:player_client=tv,web,mweb'
-      : 'youtube:player_client=android_vr,tv,web',
   ];
 
   if (cookiesFile) {
-    args.push('--cookies', cookiesFile);
+    args.push('--extractor-args', 'youtube:player_client=tv,web,mweb', '--cookies', cookiesFile);
   }
 
   return args;
@@ -96,10 +121,6 @@ function formatYtDlpError(rawMessage, fallbackMessage) {
   return fallbackMessage;
 }
 
-/**
- * Extracts and normalizes a YouTube video URL to a canonical watch URL.
- * Returns null if the URL is not a valid YouTube video URL.
- */
 function parseYouTubeUrl(rawUrl) {
   if (typeof rawUrl !== 'string') return null;
   const trimmed = rawUrl.trim();
@@ -167,9 +188,6 @@ function sanitizeFilename(title, fallbackId) {
   return cleaned || `youaudio-${fallbackId}`;
 }
 
-/**
- * Fast metadata lookup (~300-800ms) using YouTube oEmbed + watch page duration check.
- */
 async function fetchFastVideoInfo(canonicalUrl, videoId) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
@@ -245,6 +263,139 @@ function runYtDlpFastPrint(canonicalUrl) {
   });
 }
 
+function runFfmpegConvert(inputPath, outputArgs) {
+  return new Promise((resolve, reject) => {
+    const ff = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', inputPath, ...outputArgs], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    ff.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    ff.on('error', reject);
+    ff.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(stderr.trim() || `ffmpeg exited with code ${code}`));
+    });
+  });
+}
+
+/**
+ * Downloads audio once and prepares both MP4 Audio (.m4a) and MP3 (.mp3) in cache.
+ */
+function startPrepareJob(videoId, canonicalUrl) {
+  const existing = inFlightPrepares.get(videoId);
+  if (existing) return existing;
+
+  const job = {
+    listeners: new Set(),
+    lastEvent: { progress: 5, stage: 'Connecting to YouTube...', mp4Ready: false, mp3Ready: false },
+    emit(event) {
+      this.lastEvent = event;
+      for (const listener of this.listeners) {
+        listener(event);
+      }
+    },
+    promise: null,
+  };
+
+  inFlightPrepares.set(videoId, job);
+
+  job.promise = (async () => {
+    cleanupOldCache();
+    const dir = path.join(CACHE_ROOT, `${videoId}-${Date.now()}`);
+    await fsp.mkdir(dir, { recursive: true });
+    const rawTemplate = path.join(dir, 'source.%(ext)s');
+
+    try {
+      job.emit({ progress: 12, stage: 'Fetching audio stream...', mp4Ready: false, mp3Ready: false });
+
+      await new Promise((resolve, reject) => {
+        const args = [
+          ...buildYtDlpBaseArgs(),
+          '-N',
+          '4',
+          '--newline',
+          '-f',
+          'bestaudio[ext=m4a]/bestaudio/best',
+          '-o',
+          rawTemplate,
+          canonicalUrl,
+        ];
+        const ytdlp = spawn('yt-dlp', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        let stderr = '';
+
+        ytdlp.stdout.on('data', (chunk) => {
+          const text = chunk.toString();
+          const match = text.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
+          if (match) {
+            const dlPct = Math.min(100, Number(match[1]));
+            const overall = Math.round(15 + dlPct * 0.5); // 15% -> 65%
+            job.emit({
+              progress: overall,
+              stage: `Downloading audio (${Math.round(dlPct)}%)...`,
+              mp4Ready: false,
+              mp3Ready: false,
+            });
+          }
+        });
+
+        ytdlp.stderr.on('data', (chunk) => {
+          stderr += chunk.toString();
+        });
+
+        ytdlp.on('error', reject);
+        ytdlp.on('close', (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(stderr.trim() || `yt-dlp exited with code ${code}`));
+        });
+      });
+
+      const files = await fsp.readdir(dir);
+      const sourceFile = files.find((f) => f.startsWith('source.'));
+      if (!sourceFile) {
+        throw new Error('No audio file downloaded.');
+      }
+
+      const sourcePath = path.join(dir, sourceFile);
+      let mp4Path = path.join(dir, 'audio.m4a');
+      const mp3Path = path.join(dir, 'audio.mp3');
+
+      if (sourceFile.toLowerCase().endsWith('.m4a')) {
+        await fsp.rename(sourcePath, mp4Path);
+      } else {
+        job.emit({ progress: 70, stage: 'Preparing MP4 Audio...', mp4Ready: false, mp3Ready: false });
+        await runFfmpegConvert(sourcePath, ['-vn', '-c:a', 'aac', '-b:a', '192k', mp4Path]);
+      }
+
+      // MP4 Audio is ready immediately!
+      preparedCache.set(videoId, { dir, mp4Path, mp3Path: null, createdAt: Date.now() });
+      job.emit({ progress: 78, stage: 'MP4 Audio ready! Converting MP3...', mp4Ready: true, mp3Ready: false });
+
+      const mp3Input = fs.existsSync(mp4Path) ? mp4Path : sourcePath;
+      await runFfmpegConvert(mp3Input, ['-vn', '-c:a', 'libmp3lame', '-b:a', '192k', mp3Path]);
+
+      if (fs.existsSync(sourcePath) && sourcePath !== mp4Path) {
+        await fsp.rm(sourcePath, { force: true }).catch(() => {});
+      }
+
+      preparedCache.set(videoId, { dir, mp4Path, mp3Path, createdAt: Date.now() });
+      job.emit({ progress: 100, stage: 'Ready for instant download!', mp4Ready: true, mp3Ready: true, done: true });
+    } catch (err) {
+      await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+      console.error('[/api/prepare error]', err.message);
+      job.emit({
+        error: formatYtDlpError(err.message, 'Failed to prepare audio. Please try again.'),
+        done: true,
+      });
+    } finally {
+      inFlightPrepares.delete(videoId);
+    }
+  })();
+
+  return job;
+}
+
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', service: 'YouAudio' });
 });
@@ -310,7 +461,47 @@ app.post('/api/info', async (req, res) => {
   }
 });
 
-app.get('/api/download', (req, res) => {
+app.get('/api/prepare-stream', (req, res) => {
+  const parsed = parseYouTubeUrl(req.query.url);
+  if (!parsed) {
+    return res.status(400).json({ error: 'Invalid YouTube URL.' });
+  }
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+  });
+
+  const sendEvent = (payload) => {
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  const cached = preparedCache.get(parsed.videoId);
+  if (cached && cached.mp4Path && cached.mp3Path && fs.existsSync(cached.mp4Path) && fs.existsSync(cached.mp3Path)) {
+    sendEvent({ progress: 100, stage: 'Ready for instant download!', mp4Ready: true, mp3Ready: true, done: true });
+    res.end();
+    return;
+  }
+
+  const job = startPrepareJob(parsed.videoId, parsed.canonicalUrl);
+  sendEvent(job.lastEvent);
+
+  const listener = (event) => {
+    sendEvent(event);
+    if (event.done) {
+      job.listeners.delete(listener);
+      res.end();
+    }
+  };
+
+  job.listeners.add(listener);
+  req.on('close', () => {
+    job.listeners.delete(listener);
+  });
+});
+
+app.get('/api/download', async (req, res) => {
   const parsed = parseYouTubeUrl(req.query.url);
   const format = String(req.query.format || '').toLowerCase();
 
@@ -327,12 +518,33 @@ app.get('/api/download', (req, res) => {
   const downloadName = `${baseName}${targetExt}`;
   const asciiFallback = downloadName.replace(/[^\x20-\x7E]/g, '_') || `youaudio-${parsed.videoId}${targetExt}`;
 
+  // 1. Instant download from pre-prepared cache!
+  const cached = preparedCache.get(parsed.videoId);
+  const cachedFile = cached ? (isMp3 ? cached.mp3Path : cached.mp4Path) : null;
+
+  if (cachedFile && fs.existsSync(cachedFile)) {
+    try {
+      const stat = await fsp.stat(cachedFile);
+      res.writeHead(200, {
+        'Content-Type': isMp3 ? 'audio/mpeg' : 'audio/mp4',
+        'Content-Length': stat.size,
+        'Content-Disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(downloadName)}`,
+        'Cache-Control': 'no-store',
+      });
+      fs.createReadStream(cachedFile).pipe(res);
+      return;
+    } catch {
+      // Fall through to live streaming if cached file vanished
+    }
+  }
+
+  // 2. Fallback: live stream directly if not cached yet
   const ytdlpArgs = [
     ...buildYtDlpBaseArgs(),
     '-N',
     '4',
     '-f',
-    isMp3 ? 'bestaudio/best' : 'bestaudio[ext=m4a]/bestaudio',
+    isMp3 ? 'bestaudio/best' : 'bestaudio[ext=m4a]/bestaudio/best',
     '-o',
     '-',
     parsed.canonicalUrl,
@@ -386,7 +598,6 @@ app.get('/api/download', (req, res) => {
     ytdlpStderr += chunk.toString();
   });
 
-  // Start browser download immediately on first audio chunk
   outputStream.once('data', (firstChunk) => {
     if (closed) return;
     headersSent = true;

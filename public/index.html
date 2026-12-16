@@ -174,9 +174,9 @@
           <!-- Result Card -->
           <section id="result-card" class="result-card" aria-label="Audio download options" hidden>
             <div class="result-header">
-              <span class="ready-pill">
+              <span id="ready-pill" class="ready-pill is-preparing">
                 <span class="dot"></span>
-                Ready to download
+                <span id="ready-pill-text">Preparing audio...</span>
               </span>
             </div>
 
@@ -188,7 +188,18 @@
               <div class="meta-text">
                 <h2 id="video-title" class="video-title">Video Title</h2>
                 <p id="video-channel" class="video-channel">Channel Name</p>
-                <p class="ready-note">Pick your format below — your YouTube audio download starts immediately.</p>
+                <p id="ready-note" class="ready-note">Preparing your MP3 &amp; MP4 audio files so download starts in 1 second...</p>
+              </div>
+            </div>
+
+            <!-- Horizontal Prepare Progress Bar -->
+            <div id="prepare-progress-wrap" class="prepare-progress-wrap">
+              <div class="progress-meta">
+                <span id="prepare-stage">Connecting to YouTube...</span>
+                <span id="prepare-percent">0%</span>
+              </div>
+              <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-labelledby="prepare-stage">
+                <div id="prepare-bar" class="progress-bar"></div>
               </div>
             </div>
 

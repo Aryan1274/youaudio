@@ -8,6 +8,9 @@
   const formStatus = document.getElementById('form-status');
 
   const resultCard = document.getElementById('result-card');
+  const readyPill = document.getElementById('ready-pill');
+  const readyPillText = document.getElementById('ready-pill-text');
+  const readyNote = document.getElementById('ready-note');
   const videoThumb = document.getElementById('video-thumb');
   const videoDuration = document.getElementById('video-duration');
   const videoTitle = document.getElementById('video-title');
@@ -15,6 +18,14 @@
   const downloadMp3 = document.getElementById('download-mp3');
   const downloadMp4 = document.getElementById('download-mp4');
   const downloadStatus = document.getElementById('download-status');
+
+  const prepareWrap = document.getElementById('prepare-progress-wrap');
+  const prepareStage = document.getElementById('prepare-stage');
+  const preparePercent = document.getElementById('prepare-percent');
+  const prepareBar = document.getElementById('prepare-bar');
+  const progressTrack = prepareWrap.querySelector('.progress-track');
+
+  let activeEventSource = null;
 
   function isLikelyYouTubeUrl(value) {
     try {
@@ -47,10 +58,96 @@
   function setLoading(loading) {
     convertBtn.disabled = loading;
     convertBtn.classList.toggle('is-loading', loading);
-    btnLabel.textContent = loading ? 'Converting...' : 'Convert';
+    btnLabel.textContent = loading ? 'Fetching...' : 'Convert';
   }
 
-  // Clear error state on input (never yell while typing)
+  function setButtonReady(btn, ready, labelWhenReady, labelWhenPreparing) {
+    const span = btn.querySelector('span');
+    btn.classList.toggle('is-preparing', !ready);
+    btn.setAttribute('aria-disabled', String(!ready));
+    span.textContent = ready ? labelWhenReady : labelWhenPreparing;
+  }
+
+  function resetPrepareUI() {
+    if (activeEventSource) {
+      activeEventSource.close();
+      activeEventSource = null;
+    }
+    prepareWrap.hidden = false;
+    prepareBar.style.width = '5%';
+    prepareBar.classList.remove('is-done');
+    preparePercent.textContent = '5%';
+    prepareStage.textContent = 'Connecting to YouTube...';
+    progressTrack.setAttribute('aria-valuenow', '5');
+
+    readyPill.classList.add('is-preparing');
+    readyPillText.textContent = 'Preparing audio...';
+    readyNote.textContent = 'Preparing your MP3 & MP4 audio files so download starts in 1 second...';
+
+    setButtonReady(downloadMp3, false, 'Download MP3', 'Preparing MP3...');
+    setButtonReady(downloadMp4, false, 'Download MP4 Audio', 'Preparing MP4...');
+  }
+
+  function startPrepareStream(canonicalUrl) {
+    resetPrepareUI();
+
+    const streamUrl = `/api/prepare-stream?url=${encodeURIComponent(canonicalUrl)}`;
+    const es = new EventSource(streamUrl);
+    activeEventSource = es;
+
+    es.onmessage = (event) => {
+      let data;
+      try {
+        data = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+
+      if (data.error) {
+        es.close();
+        activeEventSource = null;
+        prepareWrap.hidden = true;
+        readyPill.classList.remove('is-preparing');
+        readyPillText.textContent = 'Error';
+        showStatus(data.error, 'error');
+        return;
+      }
+
+      const pct = Math.max(0, Math.min(100, Number(data.progress) || 0));
+      prepareBar.style.width = `${pct}%`;
+      preparePercent.textContent = `${pct}%`;
+      progressTrack.setAttribute('aria-valuenow', String(pct));
+      if (data.stage) {
+        prepareStage.textContent = data.stage;
+      }
+
+      if (data.mp4Ready) {
+        setButtonReady(downloadMp4, true, 'Download MP4 Audio', 'Preparing MP4...');
+      }
+      if (data.mp3Ready) {
+        setButtonReady(downloadMp3, true, 'Download MP3', 'Preparing MP3...');
+      }
+
+      if (data.done) {
+        es.close();
+        activeEventSource = null;
+        prepareBar.classList.add('is-done');
+        readyPill.classList.remove('is-preparing');
+        readyPillText.textContent = 'Ready for instant download';
+        readyNote.textContent = 'Both MP3 and MP4 Audio are ready — click to download immediately!';
+      }
+    };
+
+    es.onerror = () => {
+      // If SSE drops, enable buttons so fallback streaming still works
+      es.close();
+      activeEventSource = null;
+      setButtonReady(downloadMp4, true, 'Download MP4 Audio', 'Preparing MP4...');
+      setButtonReady(downloadMp3, true, 'Download MP3', 'Preparing MP3...');
+    };
+  }
+
+  // Clear error state on input
   urlInput.addEventListener('input', () => {
     urlInput.setCustomValidity('');
     clearStatus();
@@ -108,7 +205,6 @@
     downloadStatus.classList.remove('is-visible');
     downloadStatus.textContent = '';
     setLoading(true);
-    showStatus('Fetching video details and preparing MP3 & MP4 audio options...', 'info');
 
     try {
       const response = await fetch('/api/info', {
@@ -139,6 +235,9 @@
 
       resultCard.hidden = false;
       resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+      // Start preparing audio immediately in background with live horizontal progress bar
+      startPrepareStream(data.url);
     } catch {
       showStatus('Network error. Please make sure the YouAudio server is running.', 'error');
     } finally {
@@ -148,9 +247,13 @@
 
   // Download feedback
   [downloadMp3, downloadMp4].forEach((link) => {
-    link.addEventListener('click', () => {
+    link.addEventListener('click', (e) => {
+      if (link.classList.contains('is-preparing')) {
+        e.preventDefault();
+        return;
+      }
       const formatLabel = link.dataset.format === 'mp3' ? 'MP3' : 'MP4 Audio (M4A)';
-      downloadStatus.textContent = `Preparing your ${formatLabel} download... Your browser will save the file automatically in a few seconds.`;
+      downloadStatus.textContent = `Downloading your ${formatLabel} file now!`;
       downloadStatus.classList.add('is-visible');
     });
   });
