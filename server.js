@@ -37,7 +37,18 @@ function getCookiesFilePath() {
 
   try {
     const decoded = raw || Buffer.from(b64, 'base64').toString('utf8');
-    const normalized = decoded.replace(/\r\n/g, '\n').trim();
+    const lines = decoded
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) return trimmed;
+        if (trimmed.includes('\t')) return trimmed;
+        // Convert space-separated Netscape cookie lines (e.g. from web textareas) to tab-separated
+        const parts = trimmed.split(/\s+/);
+        return parts.length >= 7 ? parts.slice(0, 6).concat(parts.slice(6).join(' ')).join('\t') : trimmed;
+      });
+    const normalized = lines.join('\n').trim();
     if (!normalized) return null;
     fs.writeFileSync(COOKIES_PATH, `${normalized}\n`, 'utf8');
     return COOKIES_PATH;
@@ -54,8 +65,6 @@ function buildYtDlpBaseArgs() {
     '--no-warnings',
     '--js-runtimes',
     'node',
-    '--remote-components',
-    'ejs:github',
     '--extractor-args',
     cookiesFile
       ? 'youtube:player_client=tv,web,mweb'
@@ -77,11 +86,11 @@ function formatYtDlpError(rawMessage, fallbackMessage) {
   if (/private video|members-only|unavailable/i.test(msg)) {
     return 'This YouTube video is private, members-only, or unavailable.';
   }
-  const errorLine = msg
+  const lines = msg
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .reverse()
-    .find((line) => line.startsWith('ERROR:'));
+    .filter(Boolean);
+  const errorLine = [...lines].reverse().find((line) => line.startsWith('ERROR:')) || lines[lines.length - 1];
   if (errorLine) {
     return `${fallbackMessage} (${errorLine.replace(/^ERROR:\s*/, '').slice(0, 180)})`;
   }
@@ -168,7 +177,7 @@ function runYtDlpJson(canonicalUrl) {
       canonicalUrl,
     ];
 
-    execFile('yt-dlp', args, { timeout: 25000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile('yt-dlp', args, { timeout: 45000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
         const message = (stderr || err.message || 'Failed to fetch video info').trim();
         reject(new Error(message));
