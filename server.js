@@ -374,7 +374,7 @@ function startPrepareJob(videoId, canonicalUrl) {
       job.emit({ progress: 78, stage: 'MP4 Audio ready! Converting MP3...', mp4Ready: true, mp3Ready: false });
 
       const mp3Input = fs.existsSync(mp4Path) ? mp4Path : sourcePath;
-      await runFfmpegConvert(mp3Input, ['-vn', '-c:a', 'libmp3lame', '-b:a', '192k', mp3Path]);
+      await runFfmpegConvert(mp3Input, ['-vn', '-c:a', 'libmp3lame', '-b:a', '160k', '-compression_level', '7', mp3Path]);
 
       if (fs.existsSync(sourcePath) && sourcePath !== mp4Path) {
         await fsp.rm(sourcePath, { force: true }).catch(() => {});
@@ -638,7 +638,9 @@ app.get('/api/download', async (req, res) => {
         '-c:a',
         'libmp3lame',
         '-b:a',
-        '192k',
+        '160k',
+        '-compression_level',
+        '7',
         '-f',
         'mp3',
         'pipe:1',
