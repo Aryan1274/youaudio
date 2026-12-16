@@ -2,6 +2,7 @@
   const form = document.getElementById('convert-form');
   const urlInput = document.getElementById('yt-url');
   const pasteBtn = document.getElementById('paste-btn');
+  const sampleBtn = document.getElementById('sample-btn');
   const convertBtn = document.getElementById('convert-btn');
   const btnLabel = convertBtn.querySelector('.btn-label');
   const formStatus = document.getElementById('form-status');
@@ -14,24 +15,6 @@
   const downloadMp3 = document.getElementById('download-mp3');
   const downloadMp4 = document.getElementById('download-mp4');
   const downloadStatus = document.getElementById('download-status');
-  const themeToggle = document.getElementById('theme-toggle');
-
-  // Theme initialization
-  const savedTheme = localStorage.getItem('youaudio-theme');
-  if (savedTheme === 'dark' || savedTheme === 'light') {
-    document.documentElement.setAttribute('data-theme', savedTheme);
-    themeToggle.setAttribute('aria-pressed', String(savedTheme === 'dark'));
-  }
-
-  themeToggle.addEventListener('click', () => {
-    const current = document.documentElement.getAttribute('data-theme');
-    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-    const isDark = current ? current === 'dark' : prefersDark;
-    const next = isDark ? 'light' : 'dark';
-    document.documentElement.setAttribute('data-theme', next);
-    localStorage.setItem('youaudio-theme', next);
-    themeToggle.setAttribute('aria-pressed', String(next === 'dark'));
-  });
 
   function isLikelyYouTubeUrl(value) {
     try {
@@ -100,6 +83,13 @@
       urlInput.focus();
       showStatus('Clipboard permission denied. Please paste manually with Ctrl+V.', 'info');
     }
+  });
+
+  // Try sample video button
+  sampleBtn.addEventListener('click', () => {
+    urlInput.value = 'https://www.youtube.com/watch?v=jNQXAC9IVRw';
+    clearStatus();
+    form.requestSubmit();
   });
 
   // Submit form
