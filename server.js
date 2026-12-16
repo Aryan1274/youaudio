@@ -36,9 +36,10 @@ function getCookiesFilePath() {
   if (!raw && !b64) return null;
 
   try {
-    const content = raw || Buffer.from(b64, 'base64').toString('utf8');
-    if (!content.trim()) return null;
-    fs.writeFileSync(COOKIES_PATH, content, 'utf8');
+    const decoded = raw || Buffer.from(b64, 'base64').toString('utf8');
+    const normalized = decoded.replace(/\r\n/g, '\n').trim();
+    if (!normalized) return null;
+    fs.writeFileSync(COOKIES_PATH, `${normalized}\n`, 'utf8');
     return COOKIES_PATH;
   } catch (err) {
     console.error('[cookies] Failed to write cookies file:', err.message);
@@ -47,16 +48,20 @@ function getCookiesFilePath() {
 }
 
 function buildYtDlpBaseArgs() {
+  const cookiesFile = getCookiesFilePath();
   const args = [
     '--no-playlist',
     '--no-warnings',
     '--js-runtimes',
     'node',
+    '--remote-components',
+    'ejs:github',
     '--extractor-args',
-    'youtube:player_client=android_vr,tv,web',
+    cookiesFile
+      ? 'youtube:player_client=tv,web,mweb'
+      : 'youtube:player_client=android_vr,tv,web',
   ];
 
-  const cookiesFile = getCookiesFilePath();
   if (cookiesFile) {
     args.push('--cookies', cookiesFile);
   }
@@ -71,6 +76,14 @@ function formatYtDlpError(rawMessage, fallbackMessage) {
   }
   if (/private video|members-only|unavailable/i.test(msg)) {
     return 'This YouTube video is private, members-only, or unavailable.';
+  }
+  const errorLine = msg
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .reverse()
+    .find((line) => line.startsWith('ERROR:'));
+  if (errorLine) {
+    return `${fallbackMessage} (${errorLine.replace(/^ERROR:\s*/, '').slice(0, 180)})`;
   }
   return fallbackMessage;
 }
