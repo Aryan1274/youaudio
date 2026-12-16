@@ -1,7 +1,6 @@
 const express = require('express');
 const { execFile, spawn } = require('child_process');
 const fs = require('fs');
-const fsp = require('fs/promises');
 const os = require('os');
 const path = require('path');
 
@@ -10,6 +9,20 @@ const PORT = Number(process.env.PORT) || 3000;
 
 app.disable('x-powered-by');
 app.use(express.json({ limit: '16kb' }));
+
+// Required for SharedArrayBuffer / ffmpeg.wasm in the browser
+app.use((_req, res, next) => {
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  next();
+});
+
+// Serve @ffmpeg/ffmpeg, @ffmpeg/util, and @ffmpeg/core from same-origin
+app.use('/vendor/ffmpeg', express.static(path.join(__dirname, 'node_modules/@ffmpeg/ffmpeg/dist/esm'), { maxAge: '7d' }));
+app.use('/vendor/util', express.static(path.join(__dirname, 'node_modules/@ffmpeg/util/dist/esm'), { maxAge: '7d' }));
+app.use('/vendor/core', express.static(path.join(__dirname, 'node_modules/@ffmpeg/core/dist/esm'), { maxAge: '7d' }));
+
 app.use(express.static(path.join(__dirname, 'public'), {
   maxAge: 0,
   etag: true,
@@ -26,34 +39,6 @@ const YOUTUBE_HOSTS = new Set([
 
 const VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
 const COOKIES_PATH = path.join(os.tmpdir(), 'youaudio-yt-cookies.txt');
-const CACHE_ROOT = path.join(os.tmpdir(), 'youaudio-cache');
-const CACHE_TTL_MS = 15 * 60 * 1000;
-const MAX_CACHE_ITEMS = 8;
-
-// Map<videoId, { dir, mp3Path, mp4Path, createdAt }>
-const preparedCache = new Map();
-// Map<videoId, { promise, listeners: Set<fn>, lastEvent }>
-const inFlightPrepares = new Map();
-
-function cleanupOldCache() {
-  const now = Date.now();
-  for (const [id, entry] of preparedCache.entries()) {
-    if (now - entry.createdAt > CACHE_TTL_MS) {
-      preparedCache.delete(id);
-      fsp.rm(entry.dir, { recursive: true, force: true }).catch(() => {});
-    }
-  }
-  while (preparedCache.size > MAX_CACHE_ITEMS) {
-    const oldestKey = preparedCache.keys().next().value;
-    const oldest = preparedCache.get(oldestKey);
-    preparedCache.delete(oldestKey);
-    if (oldest) {
-      fsp.rm(oldest.dir, { recursive: true, force: true }).catch(() => {});
-    }
-  }
-}
-
-setInterval(cleanupOldCache, 60 * 1000).unref();
 
 /**
  * Prepares an optional Netscape cookies file from YT_COOKIES or YT_COOKIES_BASE64 env vars.
@@ -189,7 +174,7 @@ function sanitizeFilename(title, fallbackId) {
   return cleaned || `youaudio-${fallbackId}`;
 }
 
-async function fetchFastVideoInfo(canonicalUrl, videoId) {
+async function fetchFastVideoInfo(canonicalUrl) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
 
@@ -228,7 +213,6 @@ async function fetchFastVideoInfo(canonicalUrl, videoId) {
       title: oembed.title || 'YouTube Audio',
       channel: oembed.author_name || 'YouTube Creator',
       duration,
-      thumbnail: oembed.thumbnail_url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
     };
   } finally {
     clearTimeout(timer);
@@ -264,141 +248,30 @@ function runYtDlpFastPrint(canonicalUrl) {
   });
 }
 
-function runFfmpegConvert(inputPath, outputArgs) {
-  return new Promise((resolve, reject) => {
-    const ff = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', inputPath, ...outputArgs], {
-      stdio: ['ignore', 'ignore', 'pipe'],
-    });
-    let stderr = '';
-    ff.stderr.on('data', (chunk) => {
-      stderr += chunk.toString();
-    });
-    ff.on('error', reject);
-    ff.on('close', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(stderr.trim() || `ffmpeg exited with code ${code}`));
-    });
-  });
-}
-
-/**
- * Downloads audio once and prepares both MP4 Audio (.m4a) and MP3 (.mp3) in cache.
- */
-function startPrepareJob(videoId, canonicalUrl) {
-  const existing = inFlightPrepares.get(videoId);
-  if (existing) return existing;
-
-  const job = {
-    listeners: new Set(),
-    lastEvent: { progress: 5, stage: 'Connecting to YouTube...', mp4Ready: false, mp3Ready: false },
-    emit(event) {
-      this.lastEvent = event;
-      for (const listener of this.listeners) {
-        listener(event);
-      }
-    },
-    promise: null,
-  };
-
-  inFlightPrepares.set(videoId, job);
-
-  job.promise = (async () => {
-    cleanupOldCache();
-    const dir = path.join(CACHE_ROOT, `${videoId}-${Date.now()}`);
-    await fsp.mkdir(dir, { recursive: true });
-    const rawTemplate = path.join(dir, 'source.%(ext)s');
-
-    try {
-      job.emit({ progress: 12, stage: 'Fetching audio stream...', mp4Ready: false, mp3Ready: false });
-
-      await new Promise((resolve, reject) => {
-        const args = [
-          ...buildYtDlpBaseArgs(),
-          '-N',
-          '4',
-          '--newline',
-          '-f',
-          'bestaudio[ext=m4a]/bestaudio/best',
-          '-o',
-          rawTemplate,
-          canonicalUrl,
-        ];
-        const ytdlp = spawn('yt-dlp', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-        let stderr = '';
-
-        ytdlp.stdout.on('data', (chunk) => {
-          const text = chunk.toString();
-          const match = text.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
-          if (match) {
-            const dlPct = Math.min(100, Number(match[1]));
-            const overall = Math.round(15 + dlPct * 0.5); // 15% -> 65%
-            job.emit({
-              progress: overall,
-              stage: `Downloading audio (${Math.round(dlPct)}%)...`,
-              mp4Ready: false,
-              mp3Ready: false,
-            });
-          }
-        });
-
-        ytdlp.stderr.on('data', (chunk) => {
-          stderr += chunk.toString();
-        });
-
-        ytdlp.on('error', reject);
-        ytdlp.on('close', (code) => {
-          if (code === 0) resolve();
-          else reject(new Error(stderr.trim() || `yt-dlp exited with code ${code}`));
-        });
-      });
-
-      const files = await fsp.readdir(dir);
-      const sourceFile = files.find((f) => f.startsWith('source.'));
-      if (!sourceFile) {
-        throw new Error('No audio file downloaded.');
-      }
-
-      const sourcePath = path.join(dir, sourceFile);
-      let mp4Path = path.join(dir, 'audio.m4a');
-      const mp3Path = path.join(dir, 'audio.mp3');
-
-      if (sourceFile.toLowerCase().endsWith('.m4a')) {
-        await fsp.rename(sourcePath, mp4Path);
-      } else {
-        job.emit({ progress: 70, stage: 'Preparing MP4 Audio...', mp4Ready: false, mp3Ready: false });
-        await runFfmpegConvert(sourcePath, ['-vn', '-c:a', 'aac', '-b:a', '192k', mp4Path]);
-      }
-
-      // MP4 Audio is ready immediately!
-      preparedCache.set(videoId, { dir, mp4Path, mp3Path: null, createdAt: Date.now() });
-      job.emit({ progress: 78, stage: 'MP4 Audio ready! Converting MP3...', mp4Ready: true, mp3Ready: false });
-
-      const mp3Input = fs.existsSync(mp4Path) ? mp4Path : sourcePath;
-      await runFfmpegConvert(mp3Input, ['-vn', '-c:a', 'libmp3lame', '-b:a', '160k', '-compression_level', '7', mp3Path]);
-
-      if (fs.existsSync(sourcePath) && sourcePath !== mp4Path) {
-        await fsp.rm(sourcePath, { force: true }).catch(() => {});
-      }
-
-      preparedCache.set(videoId, { dir, mp4Path, mp3Path, createdAt: Date.now() });
-      job.emit({ progress: 100, stage: 'Ready for instant download!', mp4Ready: true, mp3Ready: true, done: true });
-    } catch (err) {
-      await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
-      console.error('[/api/prepare error]', err.message);
-      job.emit({
-        error: formatYtDlpError(err.message, 'Failed to prepare audio. Please try again.'),
-        done: true,
-      });
-    } finally {
-      inFlightPrepares.delete(videoId);
-    }
-  })();
-
-  return job;
-}
-
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', service: 'YouAudio' });
+});
+
+// Same-origin thumbnail proxy so Cross-Origin-Embedder-Policy: require-corp never blocks thumbnails
+app.get('/api/thumb', async (req, res) => {
+  const id = String(req.query.id || '').trim();
+  if (!VIDEO_ID_REGEX.test(id)) {
+    return res.status(400).end('Invalid video ID');
+  }
+
+  try {
+    const imgRes = await fetch(`https://i.ytimg.com/vi/${id}/hqdefault.jpg`);
+    if (!imgRes.ok) {
+      return res.status(404).end('Thumbnail not found');
+    }
+    const buf = Buffer.from(await imgRes.arrayBuffer());
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.send(buf);
+  } catch {
+    res.status(502).end('Failed to fetch thumbnail');
+  }
 });
 
 app.post('/api/info', async (req, res) => {
@@ -410,14 +283,9 @@ app.post('/api/info', async (req, res) => {
   }
 
   try {
-    let info = await fetchFastVideoInfo(parsed.canonicalUrl, parsed.videoId);
-
+    let info = await fetchFastVideoInfo(parsed.canonicalUrl);
     if (!info) {
-      const fallback = await runYtDlpFastPrint(parsed.canonicalUrl);
-      info = {
-        ...fallback,
-        thumbnail: `https://i.ytimg.com/vi/${parsed.videoId}/hqdefault.jpg`,
-      };
+      info = await runYtDlpFastPrint(parsed.canonicalUrl);
     }
 
     return res.json({
@@ -427,21 +295,21 @@ app.post('/api/info', async (req, res) => {
       channel: info.channel,
       duration: info.duration,
       durationText: formatDuration(info.duration),
-      thumbnail: info.thumbnail,
+      thumbnail: `/api/thumb?id=${parsed.videoId}`,
       formats: [
         {
           id: 'mp3',
           label: 'MP3 Audio',
           ext: 'mp3',
-          quality: 'High Quality',
-          description: 'Universal MP3 audio compatible with all devices',
+          quality: '192 kbps',
+          description: 'Converted in your browser for universal compatibility',
         },
         {
           id: 'mp4',
           label: 'MP4 Audio',
           ext: 'm4a',
           quality: 'Original AAC',
-          description: 'Crisp MPEG-4 audio (M4A) with smaller file size',
+          description: 'Direct crisp MPEG-4 audio (M4A) stream',
         },
       ],
     });
@@ -462,247 +330,88 @@ app.post('/api/info', async (req, res) => {
   }
 });
 
-app.post('/api/prepare', (req, res) => {
-  const parsed = parseYouTubeUrl(req.body?.url);
-  if (!parsed) {
-    return res.status(400).json({ error: 'Invalid YouTube URL.' });
-  }
-
-  const cached = preparedCache.get(parsed.videoId);
-  if (cached && cached.mp4Path && cached.mp3Path && fs.existsSync(cached.mp4Path) && fs.existsSync(cached.mp3Path)) {
-    return res.json({
-      progress: 100,
-      stage: 'Ready for instant download!',
-      mp4Ready: true,
-      mp3Ready: true,
-      done: true,
-    });
-  }
-
-  const job = startPrepareJob(parsed.videoId, parsed.canonicalUrl);
-  return res.json(job.lastEvent);
-});
-
-app.get('/api/prepare-status', (req, res) => {
+// Direct raw M4A audio stream from yt-dlp stdout -> HTTP response (Zero FFmpeg & Zero Disk I/O on server!)
+app.get('/api/download', (req, res) => {
   const parsed = parseYouTubeUrl(req.query.url);
-  if (!parsed) {
-    return res.status(400).json({ error: 'Invalid YouTube URL.' });
-  }
-
-  res.setHeader('Cache-Control', 'no-store');
-
-  const cached = preparedCache.get(parsed.videoId);
-  if (cached && cached.mp4Path && cached.mp3Path && fs.existsSync(cached.mp4Path) && fs.existsSync(cached.mp3Path)) {
-    return res.json({
-      progress: 100,
-      stage: 'Ready for instant download!',
-      mp4Ready: true,
-      mp3Ready: true,
-      done: true,
-    });
-  }
-
-  const job = inFlightPrepares.get(parsed.videoId);
-  if (job) {
-    return res.json(job.lastEvent);
-  }
-
-  if (cached && cached.mp4Path && fs.existsSync(cached.mp4Path)) {
-    return res.json({
-      progress: 78,
-      stage: 'MP4 Audio ready! Converting MP3...',
-      mp4Ready: true,
-      mp3Ready: false,
-      done: false,
-    });
-  }
-
-  const started = startPrepareJob(parsed.videoId, parsed.canonicalUrl);
-  return res.json(started.lastEvent);
-});
-
-app.get('/api/prepare-stream', (req, res) => {
-  const parsed = parseYouTubeUrl(req.query.url);
-  if (!parsed) {
-    return res.status(400).json({ error: 'Invalid YouTube URL.' });
-  }
-
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream',
-    'Cache-Control': 'no-cache, no-transform',
-    Connection: 'keep-alive',
-  });
-
-  const sendEvent = (payload) => {
-    res.write(`data: ${JSON.stringify(payload)}\n\n`);
-  };
-
-  const cached = preparedCache.get(parsed.videoId);
-  if (cached && cached.mp4Path && cached.mp3Path && fs.existsSync(cached.mp4Path) && fs.existsSync(cached.mp3Path)) {
-    sendEvent({ progress: 100, stage: 'Ready for instant download!', mp4Ready: true, mp3Ready: true, done: true });
-    res.end();
-    return;
-  }
-
-  const job = startPrepareJob(parsed.videoId, parsed.canonicalUrl);
-  sendEvent(job.lastEvent);
-
-  const listener = (event) => {
-    sendEvent(event);
-    if (event.done) {
-      job.listeners.delete(listener);
-      res.end();
-    }
-  };
-
-  job.listeners.add(listener);
-  req.on('close', () => {
-    job.listeners.delete(listener);
-  });
-});
-
-app.get('/api/download', async (req, res) => {
-  const parsed = parseYouTubeUrl(req.query.url);
-  const format = String(req.query.format || '').toLowerCase();
+  const mode = String(req.query.mode || 'attachment').toLowerCase();
 
   if (!parsed) {
     return res.status(400).json({ error: 'Invalid YouTube URL.' });
   }
-  if (format !== 'mp3' && format !== 'mp4') {
-    return res.status(400).json({ error: 'Invalid format. Only mp3 and mp4 audio are supported.' });
-  }
 
-  const isMp3 = format === 'mp3';
-  const targetExt = isMp3 ? '.mp3' : '.m4a';
   const baseName = sanitizeFilename(req.query.title, parsed.videoId);
-  const downloadName = `${baseName}${targetExt}`;
-  const asciiFallback = downloadName.replace(/[^\x20-\x7E]/g, '_') || `youaudio-${parsed.videoId}${targetExt}`;
+  const downloadName = `${baseName}.m4a`;
+  const asciiFallback = downloadName.replace(/[^\x20-\x7E]/g, '_') || `youaudio-${parsed.videoId}.m4a`;
 
-  // 1. Instant download from pre-prepared cache!
-  const cached = preparedCache.get(parsed.videoId);
-  const cachedFile = cached ? (isMp3 ? cached.mp3Path : cached.mp4Path) : null;
-
-  if (cachedFile && fs.existsSync(cachedFile)) {
-    try {
-      const stat = await fsp.stat(cachedFile);
-      res.writeHead(200, {
-        'Content-Type': isMp3 ? 'audio/mpeg' : 'audio/mp4',
-        'Content-Length': stat.size,
-        'Content-Disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(downloadName)}`,
-        'Cache-Control': 'no-store',
-      });
-      fs.createReadStream(cachedFile).pipe(res);
-      return;
-    } catch {
-      // Fall through to live streaming if cached file vanished
-    }
-  }
-
-  // 2. Fallback: live stream directly if not cached yet
   const ytdlpArgs = [
     ...buildYtDlpBaseArgs(),
     '-N',
     '4',
     '-f',
-    isMp3 ? 'bestaudio/best' : 'bestaudio[ext=m4a]/bestaudio/best',
+    'bestaudio[ext=m4a]/bestaudio/best',
     '-o',
     '-',
     parsed.canonicalUrl,
   ];
 
   const ytdlp = spawn('yt-dlp', ytdlpArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
-  let ffmpeg = null;
-  let outputStream = ytdlp.stdout;
-  let ytdlpStderr = '';
-  let ffmpegStderr = '';
+  let stderr = '';
   let headersSent = false;
   let closed = false;
 
-  const cleanupProcesses = () => {
+  const cleanup = () => {
     if (closed) return;
     closed = true;
-    if (ytdlp && !ytdlp.killed) ytdlp.kill('SIGTERM');
-    if (ffmpeg && !ffmpeg.killed) ffmpeg.kill('SIGTERM');
+    if (!ytdlp.killed) ytdlp.kill('SIGTERM');
   };
 
-  if (isMp3) {
-    ffmpeg = spawn(
-      'ffmpeg',
-      [
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-i',
-        'pipe:0',
-        '-vn',
-        '-c:a',
-        'libmp3lame',
-        '-b:a',
-        '160k',
-        '-compression_level',
-        '7',
-        '-f',
-        'mp3',
-        'pipe:1',
-      ],
-      { stdio: ['pipe', 'pipe', 'pipe'] }
-    );
-
-    ytdlp.stdout.pipe(ffmpeg.stdin);
-    ffmpeg.stdin.on('error', () => {});
-    ffmpeg.stderr.on('data', (chunk) => {
-      ffmpegStderr += chunk.toString();
-    });
-    outputStream = ffmpeg.stdout;
-  }
-
   ytdlp.stderr.on('data', (chunk) => {
-    ytdlpStderr += chunk.toString();
+    stderr += chunk.toString();
   });
 
-  outputStream.once('data', (firstChunk) => {
+  ytdlp.stdout.once('data', (firstChunk) => {
     if (closed) return;
     headersSent = true;
-    res.writeHead(200, {
-      'Content-Type': isMp3 ? 'audio/mpeg' : 'audio/mp4',
-      'Content-Disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(downloadName)}`,
+
+    const headers = {
+      'Content-Type': 'audio/mp4',
       'Cache-Control': 'no-store',
-    });
+      'Cross-Origin-Resource-Policy': 'same-origin',
+    };
+
+    if (mode !== 'raw') {
+      headers['Content-Disposition'] = `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(downloadName)}`;
+    }
+
+    res.writeHead(200, headers);
     res.write(firstChunk);
-    outputStream.pipe(res);
+    ytdlp.stdout.pipe(res);
   });
 
-  const handleFailure = (reason) => {
-    cleanupProcesses();
-    console.error('[/api/download error]', reason);
+  ytdlp.on('error', (err) => {
+    cleanup();
+    console.error('[/api/download error]', err.message);
     if (!headersSent && !res.headersSent) {
-      res.status(502).json({
-        error: formatYtDlpError(reason, 'Audio conversion failed. Please try again.'),
-      });
+      res.status(502).json({ error: formatYtDlpError(err.message, 'Audio stream failed. Please try again.') });
     } else if (!res.writableEnded) {
       res.end();
     }
-  };
+  });
 
-  ytdlp.on('error', (err) => handleFailure(err.message));
   ytdlp.on('close', (code) => {
     if (code !== 0 && !headersSent) {
-      handleFailure(ytdlpStderr || `yt-dlp exited with code ${code}`);
+      console.error('[/api/download error]', stderr);
+      if (!res.headersSent) {
+        res.status(502).json({
+          error: formatYtDlpError(stderr || `yt-dlp exited with code ${code}`, 'Audio stream failed. Please try again.'),
+        });
+      }
+    } else if (!res.writableEnded) {
+      res.end();
     }
   });
 
-  if (ffmpeg) {
-    ffmpeg.on('error', (err) => handleFailure(err.message));
-    ffmpeg.on('close', (code) => {
-      if (code !== 0 && !headersSent) {
-        handleFailure(ffmpegStderr || ytdlpStderr || `ffmpeg exited with code ${code}`);
-      } else if (!res.writableEnded) {
-        res.end();
-      }
-    });
-  }
-
-  res.on('close', cleanupProcesses);
+  res.on('close', cleanup);
 });
 
 app.listen(PORT, () => {

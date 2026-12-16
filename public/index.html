@@ -174,9 +174,9 @@
           <!-- Result Card -->
           <section id="result-card" class="result-card" aria-label="Audio download options" hidden>
             <div class="result-header">
-              <span id="ready-pill" class="ready-pill is-preparing">
+              <span id="ready-pill" class="ready-pill">
                 <span class="dot"></span>
-                <span id="ready-pill-text">Preparing audio...</span>
+                <span id="ready-pill-text">Ready to download</span>
               </span>
             </div>
 
@@ -188,14 +188,14 @@
               <div class="meta-text">
                 <h2 id="video-title" class="video-title">Video Title</h2>
                 <p id="video-channel" class="video-channel">Channel Name</p>
-                <p id="ready-note" class="ready-note">Preparing your MP3 &amp; MP4 audio files so download starts in 1 second...</p>
+                <p id="ready-note" class="ready-note">Pick your format below — MP4 Audio streams directly, MP3 converts right in your browser.</p>
               </div>
             </div>
 
-            <!-- Horizontal Prepare Progress Bar -->
-            <div id="prepare-progress-wrap" class="prepare-progress-wrap">
+            <!-- Horizontal Progress Bar (used during MP3 download & browser conversion) -->
+            <div id="prepare-progress-wrap" class="prepare-progress-wrap" hidden>
               <div class="progress-meta">
-                <span id="prepare-stage">Connecting to YouTube...</span>
+                <span id="prepare-stage">Downloading audio...</span>
                 <span id="prepare-percent">0%</span>
               </div>
               <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-labelledby="prepare-stage">
@@ -353,6 +353,6 @@
     </div>
   </footer>
 
-  <script src="/app.js?v=3" defer></script>
+  <script type="module" src="/app.js?v=5"></script>
 </body>
 </html>

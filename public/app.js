@@ -1,283 +1,325 @@
-(() => {
-  const form = document.getElementById('convert-form');
-  const urlInput = document.getElementById('yt-url');
-  const pasteBtn = document.getElementById('paste-btn');
-  const sampleBtn = document.getElementById('sample-btn');
-  const convertBtn = document.getElementById('convert-btn');
-  const btnLabel = convertBtn.querySelector('.btn-label');
-  const formStatus = document.getElementById('form-status');
+import { FFmpeg } from '/vendor/ffmpeg/index.js';
+import { toBlobURL } from '/vendor/util/index.js';
 
-  const resultCard = document.getElementById('result-card');
-  const readyPill = document.getElementById('ready-pill');
-  const readyPillText = document.getElementById('ready-pill-text');
-  const readyNote = document.getElementById('ready-note');
-  const videoThumb = document.getElementById('video-thumb');
-  const videoDuration = document.getElementById('video-duration');
-  const videoTitle = document.getElementById('video-title');
-  const videoChannel = document.getElementById('video-channel');
-  const downloadMp3 = document.getElementById('download-mp3');
-  const downloadMp4 = document.getElementById('download-mp4');
-  const downloadStatus = document.getElementById('download-status');
+const form = document.getElementById('convert-form');
+const urlInput = document.getElementById('yt-url');
+const pasteBtn = document.getElementById('paste-btn');
+const sampleBtn = document.getElementById('sample-btn');
+const convertBtn = document.getElementById('convert-btn');
+const btnLabel = convertBtn.querySelector('.btn-label');
+const formStatus = document.getElementById('form-status');
 
-  const prepareWrap = document.getElementById('prepare-progress-wrap');
-  const prepareStage = document.getElementById('prepare-stage');
-  const preparePercent = document.getElementById('prepare-percent');
-  const prepareBar = document.getElementById('prepare-bar');
-  const progressTrack = prepareWrap.querySelector('.progress-track');
+const resultCard = document.getElementById('result-card');
+const readyPill = document.getElementById('ready-pill');
+const readyPillText = document.getElementById('ready-pill-text');
+const videoThumb = document.getElementById('video-thumb');
+const videoDuration = document.getElementById('video-duration');
+const videoTitle = document.getElementById('video-title');
+const videoChannel = document.getElementById('video-channel');
+const downloadMp3 = document.getElementById('download-mp3');
+const downloadMp4 = document.getElementById('download-mp4');
+const downloadStatus = document.getElementById('download-status');
 
-  let activePollTimer = null;
-  let activeJobToken = 0;
+const prepareWrap = document.getElementById('prepare-progress-wrap');
+const prepareStage = document.getElementById('prepare-stage');
+const preparePercent = document.getElementById('prepare-percent');
+const prepareBar = document.getElementById('prepare-bar');
+const progressTrack = prepareWrap.querySelector('.progress-track');
 
-  function isLikelyYouTubeUrl(value) {
-    try {
-      const parsed = new URL(value.startsWith('http') ? value : `https://${value}`);
-      const host = parsed.hostname.toLowerCase();
-      return (
-        host === 'youtube.com' ||
-        host === 'www.youtube.com' ||
-        host === 'm.youtube.com' ||
-        host === 'music.youtube.com' ||
-        host === 'youtu.be' ||
-        host === 'www.youtu.be'
-      );
-    } catch {
-      return false;
-    }
-  }
+let currentVideo = null;
+let ffmpegInstance = null;
+let ffmpegLoadingPromise = null;
+let isConvertingMp3 = false;
 
-  function showStatus(message, type = 'info') {
-    formStatus.textContent = message;
-    formStatus.className = `form-status is-${type}`;
-  }
-
-  function clearStatus() {
-    formStatus.textContent = '';
-    formStatus.className = 'form-status';
-    urlInput.removeAttribute('aria-invalid');
-  }
-
-  function setLoading(loading) {
-    convertBtn.disabled = loading;
-    convertBtn.classList.toggle('is-loading', loading);
-    btnLabel.textContent = loading ? 'Fetching...' : 'Convert';
-  }
-
-  function setButtonReady(btn, ready, labelWhenReady, labelWhenPreparing) {
-    const span = btn.querySelector('span');
-    btn.classList.toggle('is-preparing', !ready);
-    btn.setAttribute('aria-disabled', String(!ready));
-    span.textContent = ready ? labelWhenReady : labelWhenPreparing;
-  }
-
-  function stopPolling() {
-    activeJobToken += 1;
-    if (activePollTimer) {
-      clearTimeout(activePollTimer);
-      activePollTimer = null;
-    }
-  }
-
-  function resetPrepareUI() {
-    stopPolling();
-    prepareWrap.hidden = false;
-    prepareBar.style.width = '0%';
-    prepareBar.classList.remove('is-done');
-    preparePercent.textContent = '0%';
-    prepareStage.textContent = 'Starting download...';
-    progressTrack.setAttribute('aria-valuenow', '0');
-
-    readyPill.classList.add('is-preparing');
-    readyPillText.textContent = 'Preparing audio...';
-    readyNote.textContent = 'Preparing your MP3 & MP4 audio files so download starts in 1 second...';
-
-    setButtonReady(downloadMp3, false, 'Download MP3', 'Preparing MP3...');
-    setButtonReady(downloadMp4, false, 'Download MP4 Audio', 'Preparing MP4...');
-  }
-
-  function applyPrepareState(data) {
-    if (data.error) {
-      stopPolling();
-      prepareWrap.hidden = true;
-      readyPill.classList.remove('is-preparing');
-      readyPillText.textContent = 'Error';
-      showStatus(data.error, 'error');
-      return true;
-    }
-
-    const pct = Math.max(0, Math.min(100, Number(data.progress) || 0));
-    prepareBar.style.width = `${pct}%`;
-    preparePercent.textContent = `${pct}%`;
-    progressTrack.setAttribute('aria-valuenow', String(pct));
-    if (data.stage) {
-      prepareStage.textContent = data.stage;
-    }
-
-    if (data.mp4Ready) {
-      setButtonReady(downloadMp4, true, 'Download MP4 Audio', 'Preparing MP4...');
-    }
-    if (data.mp3Ready) {
-      setButtonReady(downloadMp3, true, 'Download MP3', 'Preparing MP3...');
-    }
-
-    if (data.done) {
-      stopPolling();
-      prepareBar.classList.add('is-done');
-      readyPill.classList.remove('is-preparing');
-      readyPillText.textContent = 'Ready for instant download';
-      readyNote.textContent = 'Both MP3 and MP4 Audio are ready — click to download immediately!';
-      return true;
-    }
-
+function isLikelyYouTubeUrl(value) {
+  try {
+    const parsed = new URL(value.startsWith('http') ? value : `https://${value}`);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'youtube.com' ||
+      host === 'www.youtube.com' ||
+      host === 'm.youtube.com' ||
+      host === 'music.youtube.com' ||
+      host === 'youtu.be' ||
+      host === 'www.youtu.be'
+    );
+  } catch {
     return false;
   }
+}
 
-  async function startPrepareStream(canonicalUrl) {
-    resetPrepareUI();
-    const myToken = activeJobToken;
+function showStatus(message, type = 'info') {
+  formStatus.textContent = message;
+  formStatus.className = `form-status is-${type}`;
+}
 
+function clearStatus() {
+  formStatus.textContent = '';
+  formStatus.className = 'form-status';
+  urlInput.removeAttribute('aria-invalid');
+}
+
+function setLoading(loading) {
+  convertBtn.disabled = loading;
+  convertBtn.classList.toggle('is-loading', loading);
+  btnLabel.textContent = loading ? 'Fetching...' : 'Convert';
+}
+
+function updateProgress(percent, stageText, isDone = false) {
+  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+  prepareWrap.hidden = false;
+  prepareBar.style.width = `${clamped}%`;
+  prepareBar.classList.toggle('is-done', isDone);
+  preparePercent.textContent = `${clamped}%`;
+  prepareStage.textContent = stageText;
+  progressTrack.setAttribute('aria-valuenow', String(clamped));
+}
+
+function sanitizeDownloadName(title, fallbackId) {
+  const cleaned = String(title || '')
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+  return cleaned || `youaudio-${fallbackId}`;
+}
+
+async function getFFmpeg() {
+  if (ffmpegInstance) return ffmpegInstance;
+  if (ffmpegLoadingPromise) return ffmpegLoadingPromise;
+
+  ffmpegLoadingPromise = (async () => {
+    const ffmpeg = new FFmpeg();
+    ffmpeg.on('progress', ({ progress }) => {
+      if (isConvertingMp3 && Number.isFinite(progress)) {
+        const pct = 55 + Math.min(1, Math.max(0, progress)) * 45; // 55% -> 100%
+        updateProgress(pct, `Converting to MP3... ${Math.round(Math.min(1, Math.max(0, progress)) * 100)}%`);
+      }
+    });
+
+    const coreURL = await toBlobURL('/vendor/core/ffmpeg-core.js', 'text/javascript');
+    const wasmURL = await toBlobURL('/vendor/core/ffmpeg-core.wasm', 'application/wasm');
+    await ffmpeg.load({ coreURL, wasmURL });
+
+    ffmpegInstance = ffmpeg;
+    return ffmpeg;
+  })();
+
+  try {
+    return await ffmpegLoadingPromise;
+  } catch (err) {
+    ffmpegLoadingPromise = null;
+    throw err;
+  }
+}
+
+async function fetchRawAudioWithProgress(url) {
+  const res = await fetch(url);
+  if (!res.ok) {
+    let message = 'Failed to download audio stream from server.';
     try {
-      const startRes = await fetch('/api/prepare', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: canonicalUrl }),
-      });
-      if (myToken !== activeJobToken) return;
-      if (startRes.ok) {
-        const initial = await startRes.json();
-        if (applyPrepareState(initial)) return;
-      }
+      const errData = await res.json();
+      if (errData.error) message = errData.error;
     } catch {
-      // Continue to polling
+      // Ignore JSON parse error
     }
-
-    const poll = async () => {
-      if (myToken !== activeJobToken) return;
-      try {
-        const res = await fetch(`/api/prepare-status?url=${encodeURIComponent(canonicalUrl)}`);
-        if (myToken !== activeJobToken) return;
-        if (res.ok) {
-          const data = await res.json();
-          if (applyPrepareState(data)) return;
-        }
-      } catch {
-        // Retry on next tick
-      }
-      if (myToken === activeJobToken) {
-        activePollTimer = setTimeout(poll, 450);
-      }
-    };
-
-    activePollTimer = setTimeout(poll, 450);
+    throw new Error(message);
   }
 
-  // Clear error state on input
-  urlInput.addEventListener('input', () => {
-    urlInput.setCustomValidity('');
-    clearStatus();
-  });
+  const contentLength = Number(res.headers.get('content-length')) || 0;
+  const reader = res.body.getReader();
+  const chunks = [];
+  let received = 0;
 
-  // Validate on blur only if user entered something
-  urlInput.addEventListener('blur', () => {
-    const val = urlInput.value.trim();
-    if (val && !isLikelyYouTubeUrl(val)) {
-      urlInput.setAttribute('aria-invalid', 'true');
-      showStatus('Please enter a valid YouTube link (youtube.com or youtu.be).', 'error');
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    received += value.byteLength;
+
+    const mb = (received / (1024 * 1024)).toFixed(1);
+    if (contentLength > 0) {
+      const pct = 10 + (received / contentLength) * 40;
+      updateProgress(pct, `Downloading audio (${mb} MB)...`);
+    } else {
+      // Smoothly advance between 10% and 48% while streaming
+      const pct = Math.min(48, 10 + received / (150 * 1024));
+      updateProgress(pct, `Downloading audio (${mb} MB)...`);
     }
-  });
+  }
 
-  // Paste button
-  pasteBtn.addEventListener('click', async () => {
-    if (!navigator.clipboard?.readText) {
-      urlInput.focus();
-      showStatus('Press Ctrl+V (or Cmd+V) to paste your YouTube link.', 'info');
-      return;
-    }
-    try {
-      const text = await navigator.clipboard.readText();
-      if (text) {
-        urlInput.value = text.trim();
-        clearStatus();
-        urlInput.focus();
-      }
-    } catch {
-      urlInput.focus();
-      showStatus('Clipboard permission denied. Please paste manually with Ctrl+V.', 'info');
-    }
-  });
+  const result = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return result;
+}
 
-  // Try sample video button
-  sampleBtn.addEventListener('click', () => {
-    urlInput.value = 'https://www.youtube.com/watch?v=jNQXAC9IVRw';
-    clearStatus();
-    form.requestSubmit();
-  });
+function triggerBlobDownload(blob, filename) {
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objectUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+}
 
-  // Submit form
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const rawUrl = urlInput.value.trim();
+// Clear error state on input
+urlInput.addEventListener('input', () => {
+  urlInput.setCustomValidity('');
+  clearStatus();
+});
 
-    if (!rawUrl || !isLikelyYouTubeUrl(rawUrl)) {
-      urlInput.setAttribute('aria-invalid', 'true');
-      showStatus('Please paste a valid YouTube video URL first.', 'error');
-      urlInput.focus();
-      return;
-    }
+// Validate on blur only if user entered something
+urlInput.addEventListener('blur', () => {
+  const val = urlInput.value.trim();
+  if (val && !isLikelyYouTubeUrl(val)) {
+    urlInput.setAttribute('aria-invalid', 'true');
+    showStatus('Please enter a valid YouTube link (youtube.com or youtu.be).', 'error');
+  }
+});
 
-    clearStatus();
-    downloadStatus.classList.remove('is-visible');
-    downloadStatus.textContent = '';
-    setLoading(true);
-
-    try {
-      const response = await fetch('/api/info', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: rawUrl }),
-      });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        urlInput.setAttribute('aria-invalid', 'true');
-        showStatus(data.error || 'Could not process this YouTube URL.', 'error');
-        resultCard.hidden = true;
-        return;
-      }
-
+// Paste button
+pasteBtn.addEventListener('click', async () => {
+  if (!navigator.clipboard?.readText) {
+    urlInput.focus();
+    showStatus('Press Ctrl+V (or Cmd+V) to paste your YouTube link.', 'info');
+    return;
+  }
+  try {
+    const text = await navigator.clipboard.readText();
+    if (text) {
+      urlInput.value = text.trim();
       clearStatus();
-      videoThumb.src = data.thumbnail;
-      videoThumb.alt = `${data.title} thumbnail`;
-      videoDuration.textContent = data.durationText;
-      videoTitle.textContent = data.title;
-      videoChannel.textContent = data.channel;
-
-      const baseQuery = `url=${encodeURIComponent(data.url)}&title=${encodeURIComponent(data.title)}`;
-      downloadMp3.href = `/api/download?${baseQuery}&format=mp3`;
-      downloadMp4.href = `/api/download?${baseQuery}&format=mp4`;
-
-      resultCard.hidden = false;
-      resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-
-      // Start preparing audio immediately in background with live horizontal progress bar
-      startPrepareStream(data.url);
-    } catch {
-      showStatus('Network error. Please make sure the YouAudio server is running.', 'error');
-    } finally {
-      setLoading(false);
+      urlInput.focus();
     }
-  });
+  } catch {
+    urlInput.focus();
+    showStatus('Clipboard permission denied. Please paste manually with Ctrl+V.', 'info');
+  }
+});
 
-  // Download feedback
-  [downloadMp3, downloadMp4].forEach((link) => {
-    link.addEventListener('click', (e) => {
-      if (link.classList.contains('is-preparing')) {
-        e.preventDefault();
-        return;
-      }
-      const formatLabel = link.dataset.format === 'mp3' ? 'MP3' : 'MP4 Audio (M4A)';
-      downloadStatus.textContent = `Downloading your ${formatLabel} file now!`;
-      downloadStatus.classList.add('is-visible');
+// Try sample video button
+sampleBtn.addEventListener('click', () => {
+  urlInput.value = 'https://www.youtube.com/watch?v=jNQXAC9IVRw';
+  clearStatus();
+  form.requestSubmit();
+});
+
+// Submit form (Instant metadata lookup)
+form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const rawUrl = urlInput.value.trim();
+
+  if (!rawUrl || !isLikelyYouTubeUrl(rawUrl)) {
+    urlInput.setAttribute('aria-invalid', 'true');
+    showStatus('Please paste a valid YouTube video URL first.', 'error');
+    urlInput.focus();
+    return;
+  }
+
+  clearStatus();
+  downloadStatus.classList.remove('is-visible');
+  downloadStatus.textContent = '';
+  prepareWrap.hidden = true;
+  setLoading(true);
+
+  try {
+    const response = await fetch('/api/info', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: rawUrl }),
     });
-  });
-})();
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      urlInput.setAttribute('aria-invalid', 'true');
+      showStatus(data.error || 'Could not process this YouTube URL.', 'error');
+      resultCard.hidden = true;
+      return;
+    }
+
+    currentVideo = data;
+    clearStatus();
+    videoThumb.src = data.thumbnail;
+    videoThumb.alt = `${data.title} thumbnail`;
+    videoDuration.textContent = data.durationText;
+    videoTitle.textContent = data.title;
+    videoChannel.textContent = data.channel;
+
+    readyPill.classList.remove('is-preparing');
+    readyPillText.textContent = 'Ready to download';
+
+    const baseQuery = `url=${encodeURIComponent(data.url)}&title=${encodeURIComponent(data.title)}`;
+    downloadMp4.href = `/api/download?${baseQuery}`;
+    downloadMp3.href = '#';
+
+    resultCard.hidden = false;
+    resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  } catch {
+    showStatus('Network error. Please make sure the YouAudio server is running.', 'error');
+  } finally {
+    setLoading(false);
+  }
+});
+
+// Direct MP4 Audio download (streams straight from backend with zero FFmpeg)
+downloadMp4.addEventListener('click', () => {
+  downloadStatus.textContent = 'Starting direct MP4 Audio (M4A) download...';
+  downloadStatus.classList.add('is-visible');
+});
+
+// Client-side MP3 conversion using @ffmpeg/ffmpeg WebAssembly
+downloadMp3.addEventListener('click', async (e) => {
+  e.preventDefault();
+  if (!currentVideo || isConvertingMp3) return;
+
+  isConvertingMp3 = true;
+  const mp3Span = downloadMp3.querySelector('span');
+  downloadMp3.classList.add('is-preparing');
+  mp3Span.textContent = 'Converting MP3...';
+  downloadStatus.classList.remove('is-visible');
+  clearStatus();
+
+  try {
+    updateProgress(5, 'Downloading audio...');
+    const rawUrl = `/api/download?url=${encodeURIComponent(currentVideo.url)}&mode=raw`;
+
+    // Load FFmpeg.wasm in parallel with downloading audio
+    const [audioBytes, ffmpeg] = await Promise.all([
+      fetchRawAudioWithProgress(rawUrl),
+      getFFmpeg(),
+    ]);
+
+    updateProgress(55, 'Converting to MP3...');
+    await ffmpeg.writeFile('input.m4a', audioBytes);
+    await ffmpeg.exec(['-i', 'input.m4a', '-vn', '-c:a', 'libmp3lame', '-b:a', '192k', 'output.mp3']);
+    const mp3Data = await ffmpeg.readFile('output.mp3');
+
+    await Promise.allSettled([
+      ffmpeg.deleteFile('input.m4a'),
+      ffmpeg.deleteFile('output.mp3'),
+    ]);
+
+    updateProgress(100, 'MP3 Ready! Saving file...', true);
+
+    const mp3Blob = new Blob([mp3Data.buffer], { type: 'audio/mpeg' });
+    const fileName = `${sanitizeDownloadName(currentVideo.title, currentVideo.id)}.mp3`;
+    triggerBlobDownload(mp3Blob, fileName);
+
+    downloadStatus.textContent = 'MP3 converted in your browser and saved!';
+    downloadStatus.classList.add('is-visible');
+  } catch (err) {
+    prepareWrap.hidden = true;
+    showStatus(err.message || 'Could not convert to MP3. Try MP4 Audio instead.', 'error');
+  } finally {
+    isConvertingMp3 = false;
+    downloadMp3.classList.remove('is-preparing');
+    mp3Span.textContent = 'Download MP3';
+  }
+});
