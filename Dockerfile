@@ -25,4 +25,4 @@ ENV NODE_ENV=production
 EXPOSE 3000
 
 # Start local bgutil PO Token HTTP server on port 4416 in background, then start YouAudio
-CMD ["sh", "-c", "node /opt/bgutil-pot/server/build/main.js & exec node server.js"]
+CMD ["sh", "-c", "node --max-old-space-size=192 /opt/bgutil-pot/server/build/main.js & exec node --max-old-space-size=256 server.js"]

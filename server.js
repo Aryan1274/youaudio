@@ -45,8 +45,6 @@ function buildYtDlpBaseArgs() {
     '15',
     '--js-runtimes',
     'node',
-    '--extractor-args',
-    `youtube:player_client=mweb,web;youtubepot-bgutilhttp:base_url=${POT_PROVIDER_URL}`,
   ];
 }
 
@@ -210,8 +208,15 @@ function runYtDlpFastPrint(canonicalUrl) {
   });
 }
 
-app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'YouAudio', potProvider: POT_PROVIDER_URL });
+app.get('/api/health', async (_req, res) => {
+  let potAlive = false;
+  try {
+    const r = await fetch(`${POT_PROVIDER_URL}/ping`, { signal: AbortSignal.timeout(1500) });
+    potAlive = r.ok;
+  } catch {
+    potAlive = false;
+  }
+  res.json({ status: 'ok', service: 'YouAudio', potProvider: POT_PROVIDER_URL, potAlive });
 });
 
 app.get('/api/thumb', async (req, res) => {
