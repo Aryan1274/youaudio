@@ -1,5 +1,7 @@
 const express = require('express');
 const { execFile, spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 const app = express();
@@ -36,9 +38,41 @@ const YOUTUBE_HOSTS = new Set([
 
 const VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
 const POT_PROVIDER_URL = process.env.POT_PROVIDER_URL || 'http://127.0.0.1:4416';
+const COOKIES_PATH = path.join(os.tmpdir(), 'youaudio-yt-cookies.txt');
+
+/**
+ * Prepares an optional Netscape cookies file from YT_COOKIES or YT_COOKIES_BASE64 env vars.
+ */
+function getCookiesFilePath() {
+  const raw = process.env.YT_COOKIES;
+  const b64 = process.env.YT_COOKIES_BASE64;
+  if (!raw && !b64) return null;
+
+  try {
+    const decoded = raw || Buffer.from(b64, 'base64').toString('utf8');
+    const lines = decoded
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) return trimmed;
+        if (trimmed.includes('\t')) return trimmed;
+        const parts = trimmed.split(/\s+/);
+        return parts.length >= 7 ? parts.slice(0, 6).concat(parts.slice(6).join(' ')).join('\t') : trimmed;
+      });
+    const normalized = lines.join('\n').trim();
+    if (!normalized) return null;
+    fs.writeFileSync(COOKIES_PATH, `${normalized}\n`, 'utf8');
+    return COOKIES_PATH;
+  } catch (err) {
+    console.error('[cookies] Failed to write cookies file:', err.message);
+    return null;
+  }
+}
 
 function buildYtDlpBaseArgs() {
-  return [
+  const cookiesFile = getCookiesFilePath();
+  const args = [
     '--no-playlist',
     '--no-warnings',
     '--socket-timeout',
@@ -46,6 +80,12 @@ function buildYtDlpBaseArgs() {
     '--js-runtimes',
     'node',
   ];
+
+  if (cookiesFile) {
+    args.push('--extractor-args', 'youtube:player_client=tv,web,mweb', '--cookies', cookiesFile);
+  }
+
+  return args;
 }
 
 function formatYtDlpError(rawMessage, fallbackMessage) {
@@ -216,7 +256,13 @@ app.get('/api/health', async (_req, res) => {
   } catch {
     potAlive = false;
   }
-  res.json({ status: 'ok', service: 'YouAudio', potProvider: POT_PROVIDER_URL, potAlive });
+  res.json({
+    status: 'ok',
+    service: 'YouAudio',
+    potProvider: POT_PROVIDER_URL,
+    potAlive,
+    hasCookies: Boolean(getCookiesFilePath()),
+  });
 });
 
 app.get('/api/thumb', async (req, res) => {
@@ -310,8 +356,6 @@ app.get('/api/download', (req, res) => {
 
   const ytdlpArgs = [
     ...buildYtDlpBaseArgs(),
-    '-N',
-    '4',
     '-f',
     'bestaudio[ext=m4a]/bestaudio/best',
     '-o',
