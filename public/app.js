@@ -26,71 +26,26 @@ const preparePercent = document.getElementById('prepare-percent');
 const prepareBar = document.getElementById('prepare-bar');
 const progressTrack = prepareWrap.querySelector('.progress-track');
 
-const YOUTUBE_HOSTS = new Set([
-  'youtube.com',
-  'www.youtube.com',
-  'm.youtube.com',
-  'music.youtube.com',
-  'youtu.be',
-  'www.youtu.be',
-]);
-
-const VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
-
-const PIPED_INSTANCES = [
-  'https://pipedapi.kavin.rocks',
-  'https://pipedapi.adminforge.de',
-  'https://api.piped.private.coffee',
-  'https://pipedapi.leptons.xyz',
-  'https://pipedapi.nosebs.ru',
-];
-
 let currentVideo = null;
 let ffmpegInstance = null;
 let ffmpegLoadingPromise = null;
-let isBusy = false;
+let isConvertingMp3 = false;
 
-function extractVideoId(rawUrl) {
-  if (typeof rawUrl !== 'string') return null;
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-
-  let parsed;
+function isLikelyYouTubeUrl(value) {
   try {
-    parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
+    const parsed = new URL(value.startsWith('http') ? value : `https://${value}`);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'youtube.com' ||
+      host === 'www.youtube.com' ||
+      host === 'm.youtube.com' ||
+      host === 'music.youtube.com' ||
+      host === 'youtu.be' ||
+      host === 'www.youtu.be'
+    );
   } catch {
-    return null;
+    return false;
   }
-
-  const host = parsed.hostname.toLowerCase();
-  if (!YOUTUBE_HOSTS.has(host)) return null;
-
-  if (host === 'youtu.be' || host === 'www.youtu.be') {
-    const seg = parsed.pathname.split('/').filter(Boolean)[0];
-    return seg && VIDEO_ID_REGEX.test(seg) ? seg : null;
-  }
-
-  const vParam = parsed.searchParams.get('v');
-  if (vParam && VIDEO_ID_REGEX.test(vParam)) return vParam;
-
-  const parts = parsed.pathname.split('/').filter(Boolean);
-  if ((parts[0] === 'shorts' || parts[0] === 'embed' || parts[0] === 'live') && parts[1] && VIDEO_ID_REGEX.test(parts[1])) {
-    return parts[1];
-  }
-
-  return null;
-}
-
-function formatDuration(seconds) {
-  if (!Number.isFinite(seconds) || seconds <= 0) return 'Audio';
-  const total = Math.floor(seconds);
-  const hrs = Math.floor(total / 3600);
-  const mins = Math.floor((total % 3600) / 60);
-  const secs = total % 60;
-  if (hrs > 0) {
-    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  }
-  return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
 function showStatus(message, type = 'info') {
@@ -129,78 +84,6 @@ function sanitizeDownloadName(title, fallbackId) {
   return cleaned || `youaudio-${fallbackId}`;
 }
 
-function pickBestAudioStream(audioStreams) {
-  if (!Array.isArray(audioStreams) || audioStreams.length === 0) return null;
-
-  const mp4Streams = audioStreams
-    .filter((s) => s.url && /audio\/mp4|m4a/i.test(s.mimeType || ''))
-    .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-
-  if (mp4Streams.length > 0) return mp4Streams[0];
-
-  const anyStreams = audioStreams
-    .filter((s) => s.url)
-    .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-
-  return anyStreams[0] || null;
-}
-
-async function fetchPipedVideo(videoId) {
-  let lastError = 'All public Piped instances are currently busy. Please try again.';
-
-  for (const baseUrl of PIPED_INSTANCES) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-
-    try {
-      const res = await fetch(`${baseUrl}/streams/${videoId}`, {
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        lastError = `Piped instance responded with ${res.status}`;
-        continue;
-      }
-
-      const data = await res.json();
-      if (data.error) {
-        lastError = data.error;
-        continue;
-      }
-
-      if (data.livestream) {
-        throw new Error('LIVE_STREAM');
-      }
-
-      const bestAudio = pickBestAudioStream(data.audioStreams);
-      if (!bestAudio) {
-        lastError = 'No audio stream found on this instance.';
-        continue;
-      }
-
-      return {
-        id: videoId,
-        title: data.title || 'YouTube Audio',
-        channel: data.uploader || 'YouTube Creator',
-        duration: Number(data.duration) || 0,
-        durationText: formatDuration(Number(data.duration) || 0),
-        thumbnail: data.thumbnailUrl || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-        audioUrl: bestAudio.url,
-        mimeType: bestAudio.mimeType || 'audio/mp4',
-        instance: baseUrl,
-      };
-    } catch (err) {
-      if (err.message === 'LIVE_STREAM') {
-        throw new Error('Live streams cannot be converted. Please use a standard YouTube video URL.');
-      }
-      lastError = err.name === 'AbortError' ? 'Instance timed out' : err.message;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  throw new Error(lastError);
-}
-
 async function getFFmpeg() {
   if (ffmpegInstance) return ffmpegInstance;
   if (ffmpegLoadingPromise) return ffmpegLoadingPromise;
@@ -208,7 +91,7 @@ async function getFFmpeg() {
   ffmpegLoadingPromise = (async () => {
     const ffmpeg = new FFmpeg();
     ffmpeg.on('progress', ({ progress }) => {
-      if (isBusy && Number.isFinite(progress)) {
+      if (isConvertingMp3 && Number.isFinite(progress)) {
         const pct = 55 + Math.min(1, Math.max(0, progress)) * 45;
         updateProgress(pct, `Converting to MP3 in browser... ${Math.round(Math.min(1, Math.max(0, progress)) * 100)}%`);
       }
@@ -230,10 +113,17 @@ async function getFFmpeg() {
   }
 }
 
-async function fetchStreamBytes(streamUrl, progressMax = 95) {
-  const res = await fetch(streamUrl);
+async function fetchRawAudioWithProgress(url) {
+  const res = await fetch(url);
   if (!res.ok) {
-    throw new Error(`Stream returned HTTP ${res.status}`);
+    let message = 'Failed to download audio stream from server.';
+    try {
+      const errData = await res.json();
+      if (errData.error) message = errData.error;
+    } catch {
+      // Ignore JSON parse error
+    }
+    throw new Error(message);
   }
 
   const contentLength = Number(res.headers.get('content-length')) || 0;
@@ -249,21 +139,21 @@ async function fetchStreamBytes(streamUrl, progressMax = 95) {
 
     const mb = (received / (1024 * 1024)).toFixed(1);
     if (contentLength > 0) {
-      const pct = 10 + (received / contentLength) * (progressMax - 10);
+      const pct = 10 + (received / contentLength) * 40;
       updateProgress(pct, `Downloading audio (${mb} MB)...`);
     } else {
-      const pct = Math.min(progressMax - 5, 10 + received / (150 * 1024));
+      const pct = Math.min(48, 10 + received / (150 * 1024));
       updateProgress(pct, `Downloading audio (${mb} MB)...`);
     }
   }
 
-  const bytes = new Uint8Array(received);
+  const result = new Uint8Array(received);
   let offset = 0;
   for (const chunk of chunks) {
-    bytes.set(chunk, offset);
+    result.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return bytes;
+  return result;
 }
 
 function triggerBlobDownload(blob, filename) {
@@ -277,11 +167,6 @@ function triggerBlobDownload(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
 }
 
-function setActionButtonsDisabled(disabled) {
-  downloadMp3.classList.toggle('is-preparing', disabled);
-  downloadMp4.classList.toggle('is-preparing', disabled);
-}
-
 // Clear error state on input
 urlInput.addEventListener('input', () => {
   urlInput.setCustomValidity('');
@@ -291,7 +176,7 @@ urlInput.addEventListener('input', () => {
 // Validate on blur only if user entered something
 urlInput.addEventListener('blur', () => {
   const val = urlInput.value.trim();
-  if (val && !extractVideoId(val)) {
+  if (val && !isLikelyYouTubeUrl(val)) {
     urlInput.setAttribute('aria-invalid', 'true');
     showStatus('Please enter a valid YouTube link (youtube.com or youtu.be).', 'error');
   }
@@ -324,13 +209,12 @@ sampleBtn.addEventListener('click', () => {
   form.requestSubmit();
 });
 
-// Submit form: Client-side Piped API extraction with auto-fallback
+// Submit form (Instant metadata lookup)
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
   const rawUrl = urlInput.value.trim();
-  const videoId = extractVideoId(rawUrl);
 
-  if (!videoId) {
+  if (!rawUrl || !isLikelyYouTubeUrl(rawUrl)) {
     urlInput.setAttribute('aria-invalid', 'true');
     showStatus('Please paste a valid YouTube video URL first.', 'error');
     urlInput.focus();
@@ -342,12 +226,24 @@ form.addEventListener('submit', async (e) => {
   downloadStatus.textContent = '';
   prepareWrap.hidden = true;
   setLoading(true);
-  showStatus('Fetching stream from public Piped instances...', 'info');
 
   try {
-    const data = await fetchPipedVideo(videoId);
-    currentVideo = data;
+    const response = await fetch('/api/info', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: rawUrl }),
+    });
 
+    const data = await response.json();
+
+    if (!response.ok) {
+      urlInput.setAttribute('aria-invalid', 'true');
+      showStatus(data.error || 'Could not process this YouTube URL.', 'error');
+      resultCard.hidden = true;
+      return;
+    }
+
+    currentVideo = data;
     clearStatus();
     videoThumb.src = data.thumbnail;
     videoThumb.alt = `${data.title} thumbnail`;
@@ -358,79 +254,53 @@ form.addEventListener('submit', async (e) => {
     readyPill.classList.remove('is-preparing');
     readyPillText.textContent = 'Ready to download';
 
-    downloadMp4.href = '#';
+    const baseQuery = `url=${encodeURIComponent(data.url)}&title=${encodeURIComponent(data.title)}`;
+    downloadMp4.href = `/api/download?${baseQuery}`;
     downloadMp3.href = '#';
 
     resultCard.hidden = false;
     resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  } catch (err) {
-    resultCard.hidden = true;
-    showStatus(err.message || 'Could not fetch this YouTube video. Please try again.', 'error');
+  } catch {
+    showStatus('Network error. Please make sure the YouAudio server is running.', 'error');
   } finally {
     setLoading(false);
   }
 });
 
-// Download MP4 Audio (direct browser fetch from Piped audio stream)
-downloadMp4.addEventListener('click', async (e) => {
-  e.preventDefault();
-  if (!currentVideo || isBusy) return;
-
-  isBusy = true;
-  setActionButtonsDisabled(true);
-  const mp4Span = downloadMp4.querySelector('span');
-  mp4Span.textContent = 'Downloading...';
-  downloadStatus.classList.remove('is-visible');
-  clearStatus();
-
-  try {
-    updateProgress(8, 'Fetching stream...');
-    const audioBytes = await fetchStreamBytes(currentVideo.audioUrl, 98);
-    updateProgress(100, 'MP4 Audio ready! Saving file...', true);
-
-    const blob = new Blob([audioBytes.buffer], { type: 'audio/mp4' });
-    const fileName = `${sanitizeDownloadName(currentVideo.title, currentVideo.id)}.m4a`;
-    triggerBlobDownload(blob, fileName);
-
-    downloadStatus.textContent = 'MP4 Audio (M4A) downloaded!';
-    downloadStatus.classList.add('is-visible');
-  } catch (err) {
-    prepareWrap.hidden = true;
-    showStatus(`Download failed (${err.message}). Try clicking Convert again to use another mirror.`, 'error');
-  } finally {
-    isBusy = false;
-    setActionButtonsDisabled(false);
-    mp4Span.textContent = 'Download MP4 Audio';
-  }
+// Direct MP4 Audio download (streams raw M4A directly from backend with zero server FFmpeg)
+downloadMp4.addEventListener('click', () => {
+  downloadStatus.textContent = 'Starting direct MP4 Audio (M4A) download...';
+  downloadStatus.classList.add('is-visible');
 });
 
-// Download MP3 (browser fetch + @ffmpeg/ffmpeg WebAssembly conversion)
+// Client-side MP3 conversion using @ffmpeg/ffmpeg WebAssembly
 downloadMp3.addEventListener('click', async (e) => {
   e.preventDefault();
-  if (!currentVideo || isBusy) return;
+  if (!currentVideo || isConvertingMp3) return;
 
-  isBusy = true;
-  setActionButtonsDisabled(true);
+  isConvertingMp3 = true;
   const mp3Span = downloadMp3.querySelector('span');
+  downloadMp3.classList.add('is-preparing');
   mp3Span.textContent = 'Converting MP3...';
   downloadStatus.classList.remove('is-visible');
   clearStatus();
 
   try {
-    updateProgress(5, 'Fetching stream...');
+    updateProgress(5, 'Downloading audio...');
+    const rawUrl = `/api/download?url=${encodeURIComponent(currentVideo.url)}&mode=raw`;
+
     const [audioBytes, ffmpeg] = await Promise.all([
-      fetchStreamBytes(currentVideo.audioUrl, 52),
+      fetchRawAudioWithProgress(rawUrl),
       getFFmpeg(),
     ]);
 
     updateProgress(55, 'Converting to MP3 in browser...');
-    const inputName = /webm/i.test(currentVideo.mimeType) ? 'input.webm' : 'input.m4a';
-    await ffmpeg.writeFile(inputName, audioBytes);
-    await ffmpeg.exec(['-i', inputName, '-vn', '-c:a', 'libmp3lame', '-b:a', '192k', 'output.mp3']);
+    await ffmpeg.writeFile('input.m4a', audioBytes);
+    await ffmpeg.exec(['-i', 'input.m4a', '-vn', '-c:a', 'libmp3lame', '-b:a', '192k', 'output.mp3']);
     const mp3Data = await ffmpeg.readFile('output.mp3');
 
     await Promise.allSettled([
-      ffmpeg.deleteFile(inputName),
+      ffmpeg.deleteFile('input.m4a'),
       ffmpeg.deleteFile('output.mp3'),
     ]);
 
@@ -444,10 +314,10 @@ downloadMp3.addEventListener('click', async (e) => {
     downloadStatus.classList.add('is-visible');
   } catch (err) {
     prepareWrap.hidden = true;
-    showStatus(`MP3 conversion failed (${err.message}). Try MP4 Audio or re-Convert.`, 'error');
+    showStatus(err.message || 'Could not convert to MP3. Try MP4 Audio instead.', 'error');
   } finally {
-    isBusy = false;
-    setActionButtonsDisabled(false);
+    isConvertingMp3 = false;
+    downloadMp3.classList.remove('is-preparing');
     mp3Span.textContent = 'Download MP3';
   }
 });
